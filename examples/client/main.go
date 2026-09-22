@@ -19,6 +19,10 @@ import (
 
 	"tyke-go/common"
 	"tyke-go/core"
+
+	// 注册响应路由处理器（与 C++ 客户端 include example_response_controller.h 对齐），
+	// 使 SendAsync 的即发即弃响应能经 ResponseRouter 分发到响应控制器。
+	_ "tyke-go/examples/controllers"
 )
 
 const (
@@ -106,8 +110,7 @@ func printAsyncResponse(response *core.Response, methodName string) {
 func demoSyncRequest() {
 	fmt.Println("\n>>> 1. Sync Request Demo (Send)")
 
-	request := core.AcquireRequest()
-	defer core.ReleaseRequest(request)
+	request := core.NewRequest()
 
 	request.SetModule("user_service")
 	request.SetRoute("/api/user/login")
@@ -138,8 +141,7 @@ func demoSyncRequest() {
 func demoSendAsync() {
 	fmt.Println("\n>>> 2. Async Request Demo - SendAsync (fire-and-forget)")
 
-	request := core.AcquireRequest()
-	defer core.ReleaseRequest(request)
+	request := core.NewRequest()
 
 	request.SetModule("data_service")
 	request.SetRoute("/api/async/process")
@@ -167,8 +169,7 @@ func demoSendAsync() {
 func demoSendAsyncWithFunc() {
 	fmt.Println("\n>>> 3. Async Request Demo - SendAsyncWithFunc (callback)")
 
-	request := core.AcquireRequest()
-	defer core.ReleaseRequest(request)
+	request := core.NewRequest()
 
 	request.SetModule("data_service")
 	request.SetRoute("/api/async/process")
@@ -199,8 +200,7 @@ func demoSendAsyncWithFunc() {
 func demoSendAsyncWithFuture() {
 	fmt.Println("\n>>> 4. Async Request Demo - SendAsyncWithFuture (Future/Promise)")
 
-	request := core.AcquireRequest()
-	defer core.ReleaseRequest(request)
+	request := core.NewRequest()
 
 	request.SetModule("data_service")
 	request.SetRoute("/api/async/process")
@@ -223,6 +223,11 @@ func demoSendAsyncWithFuture() {
 
 	fmt.Println("异步请求已发送，等待 Future 结果...")
 	response := future.GetResponse()
+	if response == nil {
+		fmt.Println("Future 未返回响应")
+		return
+	}
+	// R2：响应由 GC 管理，无需归还对象池。
 	printAsyncResponse(response, "SendAsyncWithFuture")
 }
 

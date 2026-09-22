@@ -1,13 +1,10 @@
-module tyke-go-project
+module tyke-go
 
-go 1.25
-
-require tyke-go v0.0.0
+go 1.24
 
 require (
-	github.com/Microsoft/go-winio v0.6.2 // indirect
-	golang.org/x/sys v0.10.0 // indirect
-	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
+	github.com/Microsoft/go-winio v0.6.2
+	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 )
 
-replace tyke-go => ./tyke
+require golang.org/x/sys v0.10.0 // indirect
