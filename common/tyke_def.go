@@ -15,6 +15,15 @@ const (
 
 	// DefaultStubTimeoutMs 请求存根（func/future）的默认超时时间。
 	DefaultStubTimeoutMs = 30000
+
+	// ProtocolVersion 是当前线协议版本，写入 ProtocolHeader.Reserved[0]。
+	//
+	// 策略与 C++ 侧 tyke::kProtocolVersion 严格一致：
+	//   - 编码侧一律写 ProtocolVersion；
+	//   - 解码侧要求对端版本**严格等于** ProtocolVersion，否则整帧拒绝。
+	//
+	// 不再接受未版本化的旧对端（0）：跨版本互通需要双方都升级到当前协议。
+	ProtocolVersion = 1
 	// HttpStatusNotFound HTTP 404 状态码，用于路由未找到场景。
 	HttpStatusNotFound = 404
 	// HttpStatusTimeout HTTP 408 状态码，用于超时场景。
@@ -42,7 +51,75 @@ const (
 	StatusInternalError StatusCode = 8
 	StatusUnavailable   StatusCode = 9
 	StatusUnknownError  StatusCode = 10
+
+	StatusInvalidArgument  StatusCode = 11 // 参数非法（调用方错误，重试无效）
+	StatusPeerDisconnected StatusCode = 12 // 对端断开/连接已关闭（可重试）
+	StatusAccessDenied     StatusCode = 13 // 无权限（策略拒绝）
+	StatusVersionMismatch  StatusCode = 14 // 协议版本不兼容
+	StatusOverloaded       StatusCode = 15 // 背压拒绝（可延后重试）
+	StatusCancelled        StatusCode = 16 // 被主动取消
+	StatusNotSupported     StatusCode = 17 // 当前实现不支持该操作
 )
+
+// IsRetryableStatus 判断状态码是否属于"可重试"类别
+func IsRetryableStatus(status StatusCode) bool {
+	switch status {
+	case StatusTimeout, StatusUnavailable, StatusPeerDisconnected, StatusOverloaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// StatusCodeName 返回状态码的可读名称
+func StatusCodeName(status StatusCode) string {
+	switch status {
+	case StatusNone:
+		return "none"
+	case StatusSuccess:
+		return "success"
+	case StatusFailure:
+		return "failure"
+	case StatusTimeout:
+		return "timeout"
+	case StatusMetadataError:
+		return "metadata_error"
+	case StatusContentError:
+		return "content_error"
+	case StatusRouteError:
+		return "route_error"
+	case StatusModuleError:
+		return "module_error"
+	case StatusInternalError:
+		return "internal_error"
+	case StatusUnavailable:
+		return "unavailable"
+	case StatusUnknownError:
+		return "unknown_error"
+	case StatusInvalidArgument:
+		return "invalid_argument"
+	case StatusPeerDisconnected:
+		return "peer_disconnected"
+	case StatusAccessDenied:
+		return "access_denied"
+	case StatusVersionMismatch:
+		return "version_mismatch"
+	case StatusOverloaded:
+		return "overloaded"
+	case StatusCancelled:
+		return "cancelled"
+	case StatusNotSupported:
+		return "not_supported"
+	default:
+		return "unknown"
+	}
+}
+
+// AcceptableProtocolVersion 判断对端声明的版本是否可接受
+// 仅接受与当前协议完全相同的版本。
+func AcceptableProtocolVersion(peerVersion uint32) bool {
+	return peerVersion == ProtocolVersion
+}
 
 // ContentType 定义消息内容的编码格式。
 type ContentType int
@@ -95,7 +172,7 @@ const (
 type ProtocolHeader struct {
 	Magic       [4]byte     // 协议魔数，必须等于 ProtocolMagic
 	MsgType     MessageType // 消息类型（请求、响应等）
-	Reserved    [3]uint32   // 保留供将来使用
-	MetadataLen uint32      // JSON 元数据部分的字节长度
-	ContentLen  uint32      // 内容/载荷部分的字节长度
+	Reserved    [3]uint32
+	MetadataLen uint32 // JSON 元数据部分的字节长度
+	ContentLen  uint32 // 内容/载荷部分的字节长度
 }

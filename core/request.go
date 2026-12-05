@@ -1,10 +1,4 @@
 // Package core implements the Tyke framework kernel.
-//
-// This file defines Request: the IPC request object supporting sync send (Send),
-// fire-and-forget (SendAsync), callback (SendAsyncWithFunc), Future
-// (SendAsyncWithFuture), and pub/sub (Subscribe/Unsubscribe/PublishContent).
-// After the R2 refactor instances are constructed via NewRequest() and managed
-// by the GC (no object pool).
 
 package core
 
@@ -12,21 +6,15 @@ import (
 	"fmt"
 
 	"tyke-go/common"
-	"tyke-go/component"
 	"tyke-go/ipc"
 )
 
 // Request 表示一个 IPC 请求，支持同步和异步
 // 发送模式（发后即忘、回调、Future）。
-//
-// R2 重构：不再使用对象池。Go 的 GC 对短生命周期对象开销极低，
-// 手动 Acquire/Release 只带来所有权追踪负担与 double-release 风险
-// （见 CODE_REVIEW_REPORT G2）。新代码直接 NewRequest()，用完即弃。
 type Request struct {
 	protocolHeader common.ProtocolHeader
 	metadata       RequestMetadata
 	content        []byte
-	context        component.Context
 }
 
 // NewRequest 创建一个新的 Request。
@@ -37,98 +25,119 @@ func NewRequest() *Request {
 	}
 }
 
-// Reset 将 Request 恢复为零值状态。
-func (r *Request) Reset() {
-	r.protocolHeader = common.ProtocolHeader{Magic: common.ProtocolMagic}
-	r.metadata = NewRequestMetadata()
-	r.content = nil
-	// 必须释放 context：若保留旧上下文，旧 TimerContext 引用无法释放
-	// （定时器残留），且新请求 GetContext() 会拿到上一条请求的上下文（状态污染）。
-	r.context = nil
-}
-
+// GetMagic 返回协议魔数 "TYKE"。
 func (r *Request) GetMagic() [4]byte {
 	return r.protocolHeader.Magic
 }
 
+// GetMessageType 返回当前请求的消息类型（同步请求/异步/订阅等）。
 func (r *Request) GetMessageType() common.MessageType {
 	return r.protocolHeader.MsgType
 }
 
+// SetMessageType 设置消息类型
+func (r *Request) SetMessageType(msgType common.MessageType) *Request {
+	r.protocolHeader.MsgType = msgType
+	return r
+}
+
+// SetContent 设置内容类型与二进制负载，并返回 r 以支持链式调用。
 func (r *Request) SetContent(contentType common.ContentType, content []byte) *Request {
 	r.metadata.SetContentType(common.ContentTypeMap[contentType])
 	r.content = content
 	return r
 }
 
+// GetContent 返回内容类型与原始负载；负载不拷贝，调用方不应修改其内容。
 func (r *Request) GetContent() (string, []byte) {
 	return r.metadata.GetContentType(), r.content
 }
 
+// SetModule 设置模块名，并返回 r 以支持链式调用。
 func (r *Request) SetModule(module string) *Request {
 	r.metadata.SetModule(module)
 	return r
 }
 
+// GetModule 返回模块名。
 func (r *Request) GetModule() string {
 	return r.metadata.GetModule()
 }
 
+// SetRoute 设置路由路径，并返回 r 以支持链式调用。
 func (r *Request) SetRoute(route string) *Request {
 	r.metadata.SetRoute(route)
 	return r
 }
 
+// GetRoute 返回路由路径。
 func (r *Request) GetRoute() string {
 	return r.metadata.GetRoute()
 }
 
+// GetMsgUUID 返回消息 UUID；首次发送前可能为空。
 func (r *Request) GetMsgUUID() string {
 	return r.metadata.GetMsgUUID()
 }
 
+// SetMsgUUID 设置消息 UUID
+//
+// 有了它，调用方可以先确定 UUID 再注册存根，从而消除"先发送后注册"
+// 的竞态——这正是 C++ 侧 Request::SetMsgUuid 存在的理由。
+// 传空串等价于"清除"，下一次发送时会重新生成。
+func (r *Request) SetMsgUUID(msgUuid string) *Request {
+	r.metadata.SetMsgUUID(msgUuid)
+	return r
+}
+
+// SetAsyncUUID 设置异步回调目标 UUID，并返回 r 以支持链式调用。
 func (r *Request) SetAsyncUUID(asyncUuid string) *Request {
 	r.metadata.SetAsyncUUID(asyncUuid)
 	return r
 }
 
+// GetAsyncUUID 返回异步回调目标 UUID。
 func (r *Request) GetAsyncUUID() string {
 	return r.metadata.GetAsyncUUID()
 }
 
+// AddMetadata 添加自定义元数据键值对；空 key 会被拒绝。
 func (r *Request) AddMetadata(key string, value common.JsonValueHolder) common.BoolResult {
 	return r.metadata.AddMetadata(key, value)
 }
 
+// GetMetadata 读取自定义元数据值及是否存在。
 func (r *Request) GetMetadata(key string) (common.JsonValueHolder, bool) {
 	return r.metadata.GetMetadata(key)
 }
 
+// SetTimeout 设置超时提示（毫秒），并返回 r 以支持链式调用。
 func (r *Request) SetTimeout(timeout uint64) *Request {
 	r.metadata.SetTimeout(timeout)
 	return r
 }
 
+// GetTimeout 返回超时提示（毫秒）。
 func (r *Request) GetTimeout() uint64 {
 	return r.metadata.GetTimeout()
 }
 
+// SetTopic 设置发布订阅主题名，并返回 r 以支持链式调用。
 func (r *Request) SetTopic(topic string) *Request {
 	r.metadata.SetTopic(topic)
 	return r
 }
 
+// GetTopic 返回发布订阅主题名。
 func (r *Request) GetTopic() string {
 	return r.metadata.GetTopic()
 }
 
-func (r *Request) SetContext(ctx component.Context) *Request {
-	r.context = ctx
-	return r
-}
-
-func (r *Request) GetContext() component.Context {
-	return r.context
+// applyDefaultModule 在请求未显式设置 module 时填入进程级默认值。
+func (r *Request) applyDefaultModule() {
+	if r.metadata.GetModule() == "" && common.ModuleName != "" {
+		r.metadata.SetModule(common.ModuleName)
+	}
 }
 
 // Send 向指定的 UUID 发送同步请求，并阻塞直到收到响应
@@ -144,6 +153,7 @@ func (r *Request) Send(sendUuid string, response *Response, timeoutMs ...uint32)
 	r.protocolHeader.MsgType = common.MessageTypeRequest
 	r.metadata.SetMsgUUID(common.GenerateUUID()).SetTimestamp(common.GenerateTimestamp())
 
+	r.applyDefaultModule()
 	dataVec, err := EncodeRequest(r)
 	if err != nil {
 		common.LogError("Encode request failed", "error", err)
@@ -179,9 +189,6 @@ func (r *Request) SendAsyncWithFunc(sendUuid string, fn func(*Response), timeout
 		tm = timeoutMs[0]
 	}
 	common.LogDebug("SendAsyncWithFunc", "send_uuid", sendUuid, "route", r.GetRoute(), "timeout", tm)
-	// 预生成消息 UUID 并先注册回调，再发送。encodeAndSend 检测到已预设 UUID 时
-	// 不会覆盖，因此发送所用 UUID 与注册条目严格一致；同时避免响应先于注册到达
-	// 而被 stub 判定未找到条目而丢弃（X-1，与 C++ 端修复对齐）。
 	r.metadata.SetMsgUUID(common.GenerateUUID())
 	RequestStubAddFunc(r.metadata.GetMsgUUID(), fn, tm)
 
@@ -234,6 +241,7 @@ func (r *Request) Subscribe(serverUuid, listenerUuid, topic string, timeoutMs ..
 	r.metadata.SetMsgUUID(common.GenerateUUID()).SetTimestamp(common.GenerateTimestamp())
 
 	var response Response
+	r.applyDefaultModule()
 	dataVec, err := EncodeRequest(r)
 	if err != nil {
 		common.LogError("Encode subscribe request failed", "error", err)
@@ -264,6 +272,7 @@ func (r *Request) Unsubscribe(serverUuid, listenerUuid, topic string, timeoutMs 
 	r.metadata.SetMsgUUID(common.GenerateUUID()).SetTimestamp(common.GenerateTimestamp())
 
 	var response Response
+	r.applyDefaultModule()
 	dataVec, err := EncodeRequest(r)
 	if err != nil {
 		common.LogError("Encode unsubscribe request failed", "error", err)
@@ -307,6 +316,7 @@ func (r *Request) encodeAndSend(sendUuid string, msgType common.MessageType, tim
 	}
 	r.metadata.SetTimestamp(common.GenerateTimestamp())
 
+	r.applyDefaultModule()
 	dataVec, err := EncodeRequest(r)
 	if err != nil {
 		common.LogError("Encode request failed", "error", err)

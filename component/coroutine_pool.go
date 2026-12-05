@@ -53,6 +53,13 @@ const (
 	DefaultScaleThreshold  = 0.8             // 默认扩容阈值
 	DefaultShrinkThreshold = 0.2             // 默认缩容阈值
 	DefaultScaleInterval   = 5 * time.Second // 默认扩缩容检查间隔
+
+	// DefaultDrainTimeout 是 Stop 等待队列排空的默认上限
+	//
+	// 与 C++ 侧 ThreadPoolConfig::drain_timeout 的 5000ms 保持一致：
+	// 取 5 秒是因为它覆盖"正常业务任务的最长合理执行时间"，同时远小于
+	// 大多数服务管理器给的退出预算（通常 10–30 秒）。
+	DefaultDrainTimeout = 5 * time.Second
 )
 
 // TaskPriority 定义任务的优先级级别。
@@ -64,9 +71,9 @@ const (
 	// PriorityLow 低优先级：适用于日志清理、数据归档等后台任务。
 	PriorityLow TaskPriority = iota
 	// PriorityMedium 中优先级（默认）：适用于普通业务逻辑处理。
-	PriorityMedium TaskPriority = iota
+	PriorityMedium
 	// PriorityHigh 高优先级：适用于紧急任务、关键路径操作。
-	PriorityHigh TaskPriority = iota
+	PriorityHigh
 )
 
 // PoolState 表示协程池的当前状态。
@@ -148,6 +155,8 @@ type CoroutinePoolConfig struct {
 	Scaling        ScalingConfig // 自动扩缩容配置
 	EnableMetrics  bool          // 是否启用指标统计
 	TaskTimeout    time.Duration // 默认任务超时时间
+	// DrainTimeout 是 Stop(true) 等待队列排空的上限
+	DrainTimeout time.Duration
 }
 
 // DefaultCoroutinePoolConfig 返回合理的默认协程池配置。
@@ -159,6 +168,7 @@ func DefaultCoroutinePoolConfig() CoroutinePoolConfig {
 		Scaling:        DefaultScalingConfig(),
 		EnableMetrics:  true,
 		TaskTimeout:    30 * time.Second,
+		DrainTimeout:   DefaultDrainTimeout,
 	}
 }
 
@@ -193,8 +203,15 @@ type CoroutinePool struct {
 	queueMu     sync.Mutex    // 保护三个队列的互斥锁
 	queueCond   *sync.Cond    // 队列等待条件变量
 
-	wg            sync.WaitGroup
-	stopCh        chan struct{}
+	wg     sync.WaitGroup
+	stopCh chan struct{}
+	// spaceCh 在 worker 取走任务（队列出现空位）时收到一个信号，
+	// 供 EnqueueWithTimeout 等待队列空间（与 C++ 侧条件变量 wait_for 对齐）。
+	spaceCh chan struct{}
+	// drainDone 在队列排空时被 close，用于把 Stop 的忙等换成事件等待
+	// 用"关闭通道"而不是"发送信号"，因为它天然支持多个等待者与多次读取。
+	drainDone     chan struct{}
+	drainDoneOnce sync.Once
 	scaleTimer    *time.Timer
 	lastScaleUp   time.Time
 	lastScaleDown time.Time
@@ -258,23 +275,19 @@ func NewCoroutinePool(config CoroutinePoolConfig) *CoroutinePool {
 		config.InitialQueue = MaxQueueSize
 	}
 
-	p := &CoroutinePool{
-		config:      config,
-		highQueue:   make([]TaskWrapper, 0, config.InitialQueue/3),
-		mediumQueue: make([]TaskWrapper, 0, config.InitialQueue/3),
-		lowQueue:    make([]TaskWrapper, 0, config.InitialQueue/3),
-		stopCh:      make(chan struct{}),
+	if config.DrainTimeout <= 0 {
+		config.DrainTimeout = DefaultDrainTimeout
 	}
 
+	p := &CoroutinePool{
+		// stopCh 必须非 nil，否则 Stop() 里的 close(cp.stopCh) 直接 panic。
+		// 构造时先建好，InitWithConfig 会按需要重建。
+		stopCh: make(chan struct{}),
+	}
 	p.queueCond = sync.NewCond(&p.queueMu)
 	p.onTaskPanic = defaultPanicHandler
-
-	p.startWorkers(config.InitialWorkers)
-	p.state.Store(int32(StateRunning))
-
-	if config.Scaling.EnableAutoScale {
-		p.startScalingLoop()
-	}
+	// 与 InitWithConfig 共用同一套初始化
+	p.InitWithConfig(config)
 
 	common.LogInfo("CoroutinePool created", "workers", config.InitialWorkers, "queue", config.InitialQueue, "priority_queues", "High/Medium/Low")
 	return p
@@ -302,13 +315,10 @@ func (cp *CoroutinePool) Init(threads int) {
 
 // InitWithConfig 使用自定义配置初始化池。
 //
-// 此方法只能在空闲池上调用一次。
-// 后续调用将被忽略并输出警告日志。
-//
 // 参数：
 //   - config: 完整的池配置。
 func (cp *CoroutinePool) InitWithConfig(config CoroutinePoolConfig) {
-	if cp.state.Load() != int32(StateIdle) {
+	if cp.state.Load() == int32(StateRunning) || cp.state.Load() == int32(StateStopping) {
 		common.LogWarn("CoroutinePool already initialized or running")
 		return
 	}
@@ -319,6 +329,16 @@ func (cp *CoroutinePool) InitWithConfig(config CoroutinePoolConfig) {
 	cp.lowQueue = make([]TaskWrapper, 0, config.InitialQueue/3)
 	cp.queueCond = sync.NewCond(&cp.queueMu)
 	cp.stopCh = make(chan struct{})
+	cp.spaceCh = make(chan struct{}, 1)
+	// drainDone 必须在这里一并（重新）初始化。
+	//
+	// 全局单例走的是 GetCoroutinePoolInstance() → &CoroutinePool{} → Init()，
+	// 绕过了 NewCoroutinePool，而只有后者初始化过 drainDone。于是单例池的
+	// notifyDrained() 看到 nil 直接返回，waitForDrain 对 nil channel 的
+	// select 永远只等到 timer —— 每次优雅关闭都白等满 5 秒预算
+	// （实测 200 个 20ms 任务 1 秒内跑完，Stop 仍耗时 5000ms）。
+	cp.drainDone = make(chan struct{})
+	cp.drainDoneOnce = sync.Once{}
 	cp.workers = 0
 
 	cp.startWorkers(config.InitialWorkers)
@@ -413,7 +433,20 @@ func (cp *CoroutinePool) workerLoop() {
 		}
 		cp.queueMu.Unlock()
 
-		cp.queueSize.Add(-1)
+		remaining := cp.queueSize.Add(-1)
+		// 队列出现空位：唤醒一个正在等待入队的 EnqueueWithTimeout 调用方。
+		select {
+		case cp.spaceCh <- struct{}{}:
+		default:
+		}
+		if remaining == 0 && cp.state.Load() == int32(StateStopping) {
+			// 队列排空事件——取代 Stop 里的 10ms 忙等轮询。
+			//
+			// 只在 StateStopping 时通知：运行期队列短暂变空是常态（正是
+			// 空闲），若那时就 close(drainDone)，等到真正 Stop 时通道早已
+			// 关闭，waitForDrain 会立刻误报"已排空"。
+			cp.notifyDrained()
+		}
 		cp.executeTask(&task)
 	}
 }
@@ -499,7 +532,7 @@ func (cp *CoroutinePool) EnqueueWithPriority(f func(), priority TaskPriority) bo
 	}
 	// 必须在持锁临界区内递增 queueSize：若在 Unlock 之后 Add，
 	// 会出现"任务已入队但计数尚未增加"的窗口，Stop(true) 的空队列判断
-	// 会误认为已排空并把队列置 nil 广播，导致该任务被静默丢弃（G-1）。
+	// 会误认为已排空并把队列置 nil 广播，导致该任务被静默丢弃
 	cp.queueSize.Add(1)
 	cp.queueMu.Unlock()
 
@@ -508,19 +541,43 @@ func (cp *CoroutinePool) EnqueueWithPriority(f func(), priority TaskPriority) bo
 	return true
 }
 
-// EnqueueWithTimeout 提交任务，带超时等待。
+// EnqueueWithTimeout 提交任务，最多等待 timeout 让队列腾出空间。
 //
-// 注意：当前实现中，此函数仅调用 Enqueue()，因为Go版本不支持等待队列空间。
-// timeout 参数被忽略。此函数存在是为了与C++版本保持API兼容性。
-//
-// 参数：
-//   - f: 要执行的任务函数。
-//   - timeout: 最大等待时间（当前被忽略）。
-//
-// 返回：
-//   - bool: 成功入队返回true，否则返回false。
+// 与 C++ 侧 ThreadPool::EnqueueWithTimeout 语义对齐：队列满时等待一个
+// 空位，超时则返回 false 并记入 TotalTasksTimeout。
 func (cp *CoroutinePool) EnqueueWithTimeout(f func(), timeout time.Duration) bool {
-	return cp.Enqueue(f)
+	if cp.state.Load() != int32(StateRunning) {
+		cp.recordTaskDropped()
+		return false
+	}
+	if cp.queueSize.Load() < int32(cp.config.InitialQueue) {
+		if cp.Enqueue(f) {
+			return true
+		}
+	}
+	if timeout <= 0 {
+		cp.recordQueueFull()
+		return false
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		if cp.state.Load() != int32(StateRunning) {
+			cp.recordTaskDropped()
+			return false
+		}
+		select {
+		case <-cp.spaceCh:
+			// 有 worker 取走了任务：可能有空位，重试一次。
+			if cp.Enqueue(f) {
+				return true
+			}
+		case <-timer.C:
+			cp.recordTaskTimeout()
+			return false
+		}
+	}
 }
 
 // EnqueueOrExecute 提交任务，如果入队失败则内联执行。
@@ -576,7 +633,7 @@ func (cp *CoroutinePool) EnqueueOrExecuteWithPriority(f func(), priority TaskPri
 		cp.mediumQueue = append(cp.mediumQueue, task)
 	}
 	// 与 EnqueueWithPriority 同理：queueSize 必须在持锁临界区内递增，
-	// 否则 Stop(true) 可能在任务已入队而计数未加的空窗误判排空（G-1）。
+	// 否则 Stop(true) 可能在任务已入队而计数未加的空窗误判排空
 	cp.queueSize.Add(1)
 	cp.queueMu.Unlock()
 
@@ -667,24 +724,36 @@ func (cp *CoroutinePool) checkAndScale() {
 //
 //	pool.Stop(true)  // 等待所有任务完成
 //	pool.Stop(false) // 立即停止
-func (cp *CoroutinePool) Stop(waitForTasks bool) {
+func (cp *CoroutinePool) Stop(waitForTasks bool) bool {
+	return cp.StopWithTimeout(waitForTasks, cp.config.DrainTimeout)
+}
+
+// StopWithTimeout 与 Stop 相同，但显式指定排空预算
+//
+// 返回值表示队列是否**真的**排空了：true 表示没有任务因超时被丢弃，
+// false 表示排空预算用尽（此时仍会继续关闭，并把丢弃的队列任务计入
+// metrics.TotalTasksDropped，宿主可据此判断"我丢了几个任务"）。
+func (cp *CoroutinePool) StopWithTimeout(waitForTasks bool, drainTimeout time.Duration) bool {
 	if !cp.state.CompareAndSwap(int32(StateRunning), int32(StateStopping)) {
-		return
+		// 已经停过：只要当前队列为空就算"已排空"，避免调用方误判。
+		return cp.queueSize.Load() == 0
 	}
 
-	common.LogInfo("CoroutinePool stopping", "wait_for_tasks", waitForTasks)
+	common.LogInfo("CoroutinePool stopping", "wait_for_tasks", waitForTasks, "drain_timeout", drainTimeout)
 
 	if cp.scaleTimer != nil {
 		cp.scaleTimer.Stop()
 	}
 
-	close(cp.stopCh)
-
+	// **必须先排空、再发停止信号**。
+	//
+	// 正确顺序：先让 worker 把队列消费完（受预算约束），再发停止信号。
+	drained := true
 	if waitForTasks {
-		for cp.queueSize.Load() > 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
+		drained = cp.waitForDrain(drainTimeout)
 	}
+
+	close(cp.stopCh)
 
 	// Set queues to nil BEFORE broadcasting so workers see nil queues and exit immediately.
 	// Previously broadcast happened before nil-assignment, creating a window where workers
@@ -696,11 +765,49 @@ func (cp *CoroutinePool) Stop(waitForTasks bool) {
 	cp.queueCond.Broadcast()
 	cp.queueMu.Unlock()
 
+	// 丢弃仍在队列里的任务（仅在排空失败时非空）并计数，避免宿主
+	// 以为"任务都跑完了"。计数必须在清空队列之前取。
+	dropped := cp.queueSize.Load()
+	if dropped > 0 {
+		cp.atomicMetrics.totalTasksDropped.Add(uint64(dropped))
+	}
+	cp.queueSize.Store(0)
+
 	cp.wg.Wait()
 
 	cp.state.Store(int32(StateStopped))
 
-	common.LogInfo("CoroutinePool stopped", "metrics", cp.GetMetrics())
+	common.LogInfo("CoroutinePool stopped", "drained", drained, "dropped", dropped, "metrics", cp.GetMetrics())
+	return drained
+}
+
+// notifyDrained 在队列变空时关闭 drainDone
+func (cp *CoroutinePool) notifyDrained() {
+	if cp.drainDone == nil {
+		return
+	}
+	cp.drainDoneOnce.Do(func() {
+		close(cp.drainDone)
+	})
+}
+
+// waitForDrain 等待队列排空，最长等待 budget；budget <= 0 表示不等待
+func (cp *CoroutinePool) waitForDrain(budget time.Duration) bool {
+	if cp.queueSize.Load() == 0 {
+		return true
+	}
+	if budget <= 0 {
+		return false
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-cp.drainDone:
+		return true
+	case <-timer.C:
+		// 超时：如实报告未排空。此时若队列恰好刚清空，也按"已排空"处理。
+		return cp.queueSize.Load() == 0
+	}
 }
 
 // GetMetrics 返回协程池运行时指标的快照。
@@ -813,9 +920,6 @@ func (cp *CoroutinePool) recordTaskCompletion(task *TaskWrapper) {
 	completed := cp.atomicMetrics.totalTasksCompleted.Add(1)
 	latency := time.Since(task.enqTime).Nanoseconds()
 	cp.metricsLock.Lock()
-	// G5 修复：无溢出滚动平均 avg += (latency - avg) / n。
-	// 原实现 avg*(n-1)+latency 在 completed 巨大时可能溢出 uint64
-	//（与 C++ 端 thread_pool.cpp 的修复对齐，见 CODE_REVIEW_REPORT G5）。
 	avg := cp.metrics.AverageTaskLatencyNs
 	cp.metrics.AverageTaskLatencyNs = avg + uint64((int64(latency)-int64(avg))/int64(completed))
 	cp.metricsLock.Unlock()

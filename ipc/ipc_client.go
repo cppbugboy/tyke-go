@@ -1,24 +1,35 @@
 // Package ipc 为 Tyke 框架提供进程间通信层。
-//
-// 本文件定义了 IPCConnection 以及顶层 IPCClientSend / IPCClientSendAsync 函数。
-// 连接从 ConnectionPoolFactory 管理的 ConnectionPool 中获取。
 package ipc
 
 import (
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"tyke-go/common"
 )
 
-// IPCConnection 包装一个平台特定的 ClientConnection，带最后使用时间
-// 跟踪以支持空闲连接清理。
 type IPCConnection struct {
 	impl     ClientConnection
 	lastUsed atomic.Int64
+	// rwTimeoutMs 是连接池配置的读写超时（ConnectionPoolConfig.RwTimeoutMs）。
+	//
+	// 与 C++ 侧 IpcConnection::Connect(name, timeout, rw_timeout) 对齐：
+	// 池里创建的连接以它作为默认 I/O 超时，即发即弃与批量发送路径
+	// （不显式传超时的调用）使用它。0 表示沿用调用方传入的超时。
+	rwTimeoutMs uint32
 }
 
-// NewIPCConnection 使用平台特定的实现创建一个新的 IPCConnection。
+// SetRWTimeout 设置该连接池连接的默认读写超时（毫秒）。
+func (c *IPCConnection) SetRWTimeout(timeoutMs uint32) {
+	c.rwTimeoutMs = timeoutMs
+}
+
+// RWTimeout 返回该连接的默认读写超时（0 表示未设置）。
+func (c *IPCConnection) RWTimeout() uint32 {
+	return c.rwTimeoutMs
+}
+
 func NewIPCConnection() *IPCConnection {
 	conn := &IPCConnection{impl: createClientConnectionImpl()}
 	conn.UpdateLastUsedTime()
@@ -38,6 +49,7 @@ func (c *IPCConnection) Connect(serverName string, timeoutMs uint32) common.Bool
 	return common.OkBool(true)
 }
 
+// Write 写入一条完整逻辑消息（必要时自动分片），并发调用由内部写锁串行化。
 func (c *IPCConnection) Write(data []byte, timeoutMs uint32) common.BoolResult {
 	common.LogDebug("Write", "size", len(data), "timeout", timeoutMs)
 	result := c.impl.Write(data, timeoutMs)
@@ -60,21 +72,33 @@ func (c *IPCConnection) WriteFrame(frame []byte, timeoutMs uint32) common.BoolRe
 	return common.OkBool(true)
 }
 
-func (c *IPCConnection) ReadLoop(callback ClientRecvDataCallback, timeoutMs uint32) common.BoolResult {
+// ReadLoop 读取并分发消息，返回带结束原因的 ReadLoopResult
+//
+// 与 C++ 侧 IpcConnection::ReadLoop 语义一致：
+//   - 对端有序关闭 / 本端 Close() 打断只记 INFO；
+//   - 只有真正的超时与协议错误才记 ERROR。
+//
+// 这样做的好处是"服务端重启导致客户端断开"这种正常事件不再刷 ERROR 日志。
+func (c *IPCConnection) ReadLoop(callback ClientRecvDataCallback, timeoutMs uint32) ReadLoopResult {
 	common.LogDebug("ReadLoop", "timeout", timeoutMs)
 	result := c.impl.ReadLoop(callback, timeoutMs)
-	if !result.HasValue() {
-		common.LogError("ReadLoop failed", "error", result.Err)
-		return common.ErrBool("read loop failed: " + result.Err)
+	if result.Status() != ReadLoopStoppedByCallback {
+		if result.IsPeerClosed() || result.IsClosedByLocal() {
+			common.LogInfo("ReadLoop ended", "status", result.Status().String(), "error", result.Err)
+		} else {
+			common.LogError("ReadLoop failed", "status", result.Status().String(), "error", result.Err)
+		}
 	}
-	return common.OkBool(true)
+	return result
 }
 
+// Close 关闭底层连接并唤醒读循环；可重复调用。
 func (c *IPCConnection) Close() {
 	common.LogDebug("Closing connection")
 	c.impl.Close()
 }
 
+// IsValid 返回连接是否仍处于已建立状态。
 func (c *IPCConnection) IsValid() bool {
 	return c.impl.IsValid()
 }
@@ -89,9 +113,6 @@ func (c *IPCConnection) GetLastUsedTime() time.Time {
 	return time.Unix(0, c.lastUsed.Load())
 }
 
-// IPCClientSend 同步地向指定名称的服务器发送请求，从连接池获取
-// 连接，并通过提供的回调等待响应。调用完成后
-// 连接被归还到连接池。
 func IPCClientSend(serverName string, request []byte, callback ClientRecvDataCallback, timeoutMs ...uint32) common.BoolResult {
 	tm := uint32(IPCDefaultTimeoutMs)
 	if len(timeoutMs) > 0 {
@@ -99,35 +120,48 @@ func IPCClientSend(serverName string, request []byte, callback ClientRecvDataCal
 	}
 	common.LogDebug("IPC client sending data", "server_name", serverName, "request_size", len(request))
 
-	pool := GetConnectionPoolFactory().GetPool(serverName)
-	conn, err := pool.Acquire()
-	if err != nil {
-		common.LogError("IPC client sending data acquire connection failed", "error", err)
-		return common.ErrBool("send: " + err.Error())
+	// 同步响应必须按 msg_uuid 精确配对，而不是"读到的第一条"。
+	expectedUuid := ""
+	if len(request) >= 28 {
+		// 28B 头之后紧跟 metadata JSON；用轻量解析取 msg_uuid 即可，
+		// 不引入对 core 包的依赖（ipc 是 core 的下层）。
+		if metaLen := int(decodeU32(request[20:24])); metaLen > 0 && 28+metaLen <= len(request) {
+			expectedUuid = extractMsgUuid(string(request[28 : 28+metaLen]))
+		}
 	}
 
-	// 使用 defer 确保连接始终被归还，即使在 panic 或意外错误时也是如此。
-	shouldReconnect := true
-	defer func() {
-		pool.Release(conn, shouldReconnect)
-	}()
+	conn := NewIPCConnection()
+	// defer 关闭，保证 panic / 任意错误路径都不会泄漏连接。
+	defer conn.Close()
 
+	if connectResult := conn.Connect(serverName, tm); !connectResult.HasValue() {
+		common.LogError("IPC client sending data connect failed", "error", connectResult.Err)
+		return common.ErrBool("send: " + connectResult.Err)
+	}
 	if writeResult := conn.Write(request, tm); !writeResult.HasValue() {
 		common.LogError("IPC client sending data write failed", "error", writeResult.Err)
 		return common.ErrBool("send: " + writeResult.Err)
 	}
-	if readResult := conn.ReadLoop(callback, tm); !readResult.HasValue() {
+	// 把"是否已收到匹配响应"编码进回调：不匹配时返回 false，ReadLoop 继续读。
+	wrapped := callback
+	if expectedUuid != "" && callback != nil {
+		wrapped = func(data []byte) bool {
+			if !messageMatchesUuid(data, expectedUuid) {
+				common.LogDebug("Sync response uuid mismatch, ignoring", "expected", expectedUuid)
+				return false
+			}
+			return callback(data)
+		}
+	}
+	if readResult := conn.ReadLoop(wrapped, tm); readResult.Status() != ReadLoopStoppedByCallback {
 		common.LogError("IPC client sending data read failed", "error", readResult.Err)
 		return common.ErrBool("send: " + readResult.Err)
 	}
 
-	shouldReconnect = false // 成功 — 将健康连接归还到池中
 	common.LogDebug("IPC client sending data completed successfully")
 	return common.OkBool(true)
 }
 
-// IPCClientSendAsync 异步地（发后即忘）向指定名称的服务器发送请求。
-// 连接在写入完成后立即归还到池中。
 func IPCClientSendAsync(serverName string, request []byte, timeoutMs ...uint32) common.BoolResult {
 	tm := uint32(IPCDefaultTimeoutMs)
 	if len(timeoutMs) > 0 {
@@ -142,7 +176,7 @@ func IPCClientSendAsync(serverName string, request []byte, timeoutMs ...uint32) 
 		return common.ErrBool("send async: " + err.Error())
 	}
 
-	if writeResult := conn.Write(request, tm); !writeResult.HasValue() {
+	if writeResult := conn.Write(request, effectiveIOTimeout(conn, tm)); !writeResult.HasValue() {
 		common.LogError("IPC client sending dataAsync write failed", "error", writeResult.Err)
 		pool.Release(conn, true)
 		return common.ErrBool("send async: write failed")
@@ -155,8 +189,6 @@ func IPCClientSendAsync(serverName string, request []byte, timeoutMs ...uint32) 
 	return common.OkBool(true)
 }
 
-// IPCClientSendBatch 批量发送多个请求（即发即弃，不等待响应）。
-// 将多个完整请求拼接为一条 MsgBatch 批量帧，减少命名管道/IOCP 系统调用次数。
 func IPCClientSendBatch(serverName string, msgs [][]byte, timeoutMs ...uint32) common.BoolResult {
 	tm := uint32(IPCDefaultTimeoutMs)
 	if len(timeoutMs) > 0 {
@@ -180,7 +212,7 @@ func IPCClientSendBatch(serverName string, msgs [][]byte, timeoutMs ...uint32) c
 
 	// 用 WriteFrame 直接写批量帧本身（不经 Write 再封一层 MsgData 帧），
 	// 否则服务端收到的是内容为批量帧字节的普通数据帧而非 MsgBatch 帧。
-	if writeResult := conn.WriteFrame(frame, tm); !writeResult.HasValue() {
+	if writeResult := conn.WriteFrame(frame, effectiveIOTimeout(conn, tm)); !writeResult.HasValue() {
 		common.LogError("IPC client batch write failed", "error", writeResult.Err)
 		pool.Release(conn, true)
 		return common.ErrBool("send batch: " + writeResult.Err)
@@ -190,4 +222,61 @@ func IPCClientSendBatch(serverName string, msgs [][]byte, timeoutMs ...uint32) c
 	pool.Release(conn, false)
 	common.LogDebug("IPC client batch sent successfully")
 	return common.OkBool(true)
+}
+
+// extractMsgUuid 从 metadata JSON 里取 msg_uuid。
+//
+// 刻意不引入 encoding/json：这里只需要一个字段，且 ipc 是 core 的下层，
+// 不能为了它把 core 的元数据结构引进来。实际元数据由本库自己生成，
+// 字段顺序与转义都受控，简单扫描即可。
+func extractMsgUuid(meta string) string {
+	const key = `"msg_uuid"`
+	i := strings.Index(meta, key)
+	if i < 0 {
+		return ""
+	}
+	j := i + len(key)
+	for j < len(meta) && (meta[j] == ' ' || meta[j] == ':') {
+		j++
+	}
+	if j >= len(meta) || meta[j] != '"' {
+		return ""
+	}
+	j++
+	start := j
+	for j < len(meta) && meta[j] != '"' {
+		j++
+	}
+	if j >= len(meta) {
+		return ""
+	}
+	return meta[start:j]
+}
+
+// messageMatchesUuid 判断一条完整的逻辑消息（28B 头 + metadata）的 msg_uuid
+// 是否等于期望值。无法解析时返回 true（宁可交给上层回调，也不吞掉数据）。
+func messageMatchesUuid(msg []byte, expected string) bool {
+	if len(msg) < 28 {
+		return true
+	}
+	metaLen := int(decodeU32(msg[20:24]))
+	if metaLen <= 0 || 28+metaLen > len(msg) {
+		return true
+	}
+	got := extractMsgUuid(string(msg[28 : 28+metaLen]))
+	if got == "" {
+		return true
+	}
+	return got == expected
+}
+
+// effectiveIOTimeout 解析池连接的实际 I/O 超时。
+func effectiveIOTimeout(conn *IPCConnection, callerTimeoutMs uint32) uint32 {
+	if conn == nil {
+		return callerTimeoutMs
+	}
+	if rw := conn.RWTimeout(); rw > 0 {
+		return rw
+	}
+	return callerTimeoutMs
 }

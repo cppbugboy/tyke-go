@@ -7,11 +7,7 @@
 //  1. 启动 C++ 回显服务端（默认监听名 "large_transfer_test"）：
 //     large_transfer_test.exe cpp-echo-server [服务名]
 //  2. 运行本跨语言大消息客户端：
-//     go run ./cmd/crosslang_test/go_large_client.go [服务名]
-//
-// 本客户端通过 Go 的 IPCConnection 发送从 1B 到 1MB 的多种大小数据，
-// 对端 C++ 回显服务端原样回显；本端接收并校验字节数与内容哈希，
-// 从而验证"跨语言 + 大消息分片/重组"传输端到端正确。
+//     go run ./cmd/crosslang_test/go_large_client [服务名]
 package main
 
 import (
@@ -22,8 +18,6 @@ import (
 	"tyke-go/ipc"
 )
 
-// simpleHash 计算与 C++ 侧 large_transfer_test.cpp 一致的 FNV-1a 32 位哈希，
-// 用于跨语言校验传输内容的一致性。
 func simpleHash(data []byte) uint32 {
 	var h uint32 = 0x811C9DC5
 	for _, b := range data {
@@ -107,7 +101,7 @@ func main() {
 			receivedData = recv
 			return true
 		}, rdTimeout)
-		if !rlResult.HasValue() {
+		if rlResult.Status() != ipc.ReadLoopStoppedByCallback {
 			fmt.Printf("[跨语言] 读取失败: %s\n", rlResult.Err)
 			failed++
 			continue

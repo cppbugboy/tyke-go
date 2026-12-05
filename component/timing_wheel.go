@@ -49,16 +49,6 @@ import (
 	"tyke-go/common"
 )
 
-// TaskType 区分不同类型的定时任务。
-type TaskType int
-
-const (
-	// TaskTypeFunc 表示函数回调任务。
-	TaskTypeFunc TaskType = iota
-	// TaskTypeFuture 表示Future/Promise任务。
-	TaskTypeFuture
-)
-
 // TimerId 是定时器任务的唯一标识符。
 type TimerId uint64
 
@@ -67,14 +57,8 @@ const InvalidTimerId TimerId = 0
 
 // TimerTask 表示一个已调度的定时器，可选支持重复行为。
 //
-// TimerTask 由 AddTaskAt/AddRepeatedTask/CancelTask 使用，通过独立 goroutine +
-// time.NewTimer 实现，不经过分层时间轮调度。
-//
-// 注意：TimerTask 和 TaskEntry 是两个独立的追踪系统，分别用于不同的 API：
-//   - TaskEntry（基于槽位数组）：AddTask / RemoveTask（分层时间轮 O(1) 调度）
-//   - TimerTask（基于独立 goroutine）：AddTaskAt / AddRepeatedTask / CancelTask
-//
-// 两个系统的任务无法互查或互操作。未来的版本将统一为单一调度机制。
+// TimerTask 由 AddTaskAt/AddRepeatedTask/CancelTask 使用；任务落到分层时间轮
+// 的槽位（TaskEntry）中，到期由 tick() 调用 callbacks[uuid] 触发。
 type TimerTask struct {
 	Id          TimerId   // 唯一标识符
 	Callback    func()    // 到期时调用的函数
@@ -89,7 +73,6 @@ type TaskEntry struct {
 	Uuid       string    // 任务的唯一标识符
 	ExpireTime time.Time // 任务到期时间
 	TimeoutMs  uint32    // 原始超时时间（毫秒）
-	Type       TaskType  // 任务类型
 }
 
 // TimingWheelLevel 表示分层时间轮中的单个层级。
@@ -124,10 +107,9 @@ type TimingWheel struct {
 	stopped      atomic.Bool        // 时间轮是否已停止
 	initialized  atomic.Bool        // 时间轮是否已初始化
 
-	onExpiredFunc   func(uuid string) // 函数任务到期回调
-	onExpiredFuture func(uuid string) // Future任务到期回调
-
 	timerTasks  map[TimerId]*TimerTask // 按ID索引的定时器任务
+	callbacks   map[string]func()      // uuid -> 回调
+	uuidToTask  map[string]*TimerTask  // uuid -> 任务，用于到期后重排重复任务
 	nextTimerId atomic.Uint64          // 下一个定时器ID
 }
 
@@ -148,6 +130,8 @@ func GetTimingWheel() *TimingWheel {
 		timingWheelInstance = &TimingWheel{
 			taskLocation: make(map[string]string),
 			timerTasks:   make(map[TimerId]*TimerTask),
+			callbacks:    make(map[string]func()),
+			uuidToTask:   make(map[string]*TimerTask),
 			stopCh:       make(chan struct{}),
 		}
 		common.LogInfo("TimingWheel instance created")
@@ -173,19 +157,6 @@ func DefaultTimingWheelConfig() TimingWheelConfig {
 	}
 }
 
-// SetExpiredCallbacks 设置到期任务的回调函数。
-//
-// 这些回调在时间轮中的任务到期时调用。
-// 使用此函数实现自定义到期处理。
-//
-// 参数：
-//   - onFunc: TaskTypeFunc任务到期时的回调。
-//   - onFuture: TaskTypeFuture任务到期时的回调。
-func (tw *TimingWheel) SetExpiredCallbacks(onFunc func(string), onFuture func(string)) {
-	tw.onExpiredFunc = onFunc
-	tw.onExpiredFuture = onFuture
-}
-
 // Init 使用可选的自定义配置初始化时间轮。
 //
 // 如果未提供配置，则使用DefaultTimingWheelConfig()。
@@ -194,11 +165,6 @@ func (tw *TimingWheel) SetExpiredCallbacks(onFunc func(string), onFuture func(st
 // 参数：
 //   - config: 可选的自定义配置。
 func (tw *TimingWheel) Init(config ...TimingWheelConfig) {
-	if tw.initialized.Load() {
-		common.LogWarn("TimingWheel already initialized")
-		return
-	}
-
 	cfg := DefaultTimingWheelConfig()
 	if len(config) > 0 {
 		cfg = config[0]
@@ -206,6 +172,10 @@ func (tw *TimingWheel) Init(config ...TimingWheelConfig) {
 
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
+	if tw.initialized.Load() {
+		common.LogWarn("TimingWheel already initialized")
+		return
+	}
 
 	tw.levels = nil
 	for _, lc := range cfg.Levels {
@@ -232,51 +202,6 @@ func (tw *TimingWheel) Init(config ...TimingWheelConfig) {
 	common.LogInfo("TimingWheel initialized", "levels", len(tw.levels))
 }
 
-// AddTask 将任务添加到具有超时时间的时间轮中。
-//
-// 任务根据超时时间放置在适当的层级和槽位中。
-// 当任务到期时，调用已注册的回调。
-//
-// 参数：
-//   - uuid: 任务的唯一标识符。
-//   - timeoutMs: 超时时间（毫秒）。
-//   - taskType: 任务类型（TaskTypeFunc或TaskTypeFuture）。
-func (tw *TimingWheel) AddTask(uuid string, timeoutMs uint32, taskType TaskType) {
-	if tw.stopped.Load() || len(tw.levels) == 0 {
-		common.LogWarn("TimingWheel not running, cannot add task", "uuid", uuid)
-		return
-	}
-
-	tw.mu.Lock()
-	defer tw.mu.Unlock()
-
-	levelIndex := tw.selectLevel(timeoutMs)
-	slot := tw.calculateSlot(levelIndex, timeoutMs)
-
-	entry := TaskEntry{
-		Uuid:       uuid,
-		ExpireTime: time.Now().Add(time.Duration(timeoutMs) * time.Millisecond),
-		TimeoutMs:  timeoutMs,
-		Type:       taskType,
-	}
-
-	tw.levels[levelIndex].slots[slot] = append(tw.levels[levelIndex].slots[slot], entry)
-	tw.taskLocation[uuid] = taskLocationKey(levelIndex, slot)
-
-	common.LogDebug("Task added to timing wheel", "uuid", uuid, "timeout", timeoutMs, "level", levelIndex, "slot", slot)
-}
-
-// RemoveTask 通过UUID从时间轮中移除任务。
-//
-// 参数：
-//   - uuid: 要移除的任务的唯一标识符。
-func (tw *TimingWheel) RemoveTask(uuid string) {
-	tw.mu.Lock()
-	defer tw.mu.Unlock()
-	delete(tw.taskLocation, uuid)
-	common.LogDebug("Task removed from timing wheel", "uuid", uuid)
-}
-
 // AddTaskAt 调度一个回调在特定截止时间执行。
 //
 // 如果截止时间已过，回调会立即在新的goroutine中执行。
@@ -301,42 +226,82 @@ func (tw *TimingWheel) AddTaskAt(deadline time.Time, cb func()) TimerId {
 
 	delay := time.Until(deadline)
 	if delay <= 0 {
-		go cb()
+		go safeInvoke(cb)
 		return InvalidTimerId
 	}
 
 	id := TimerId(tw.nextTimerId.Add(1))
-	task := &TimerTask{
+	uuid := timerUuid(id)
+
+	tw.mu.Lock()
+	if len(tw.levels) == 0 {
+		tw.mu.Unlock()
+		common.LogWarn("TimingWheel has no levels, cannot add task at")
+		return InvalidTimerId
+	}
+	// 走**分层时间轮的槽位**，不再为每个 timer 起一个 goroutine。
+	timeoutMs := uint32(delay.Milliseconds())
+	if timeoutMs == 0 {
+		timeoutMs = 1
+	}
+	levelIndex := tw.selectLevel(timeoutMs)
+	slot := tw.calculateSlot(levelIndex, timeoutMs)
+
+	tw.timerTasks[id] = &TimerTask{
 		Id:         id,
 		Callback:   cb,
 		ExpireTime: deadline,
 	}
+	tw.callbacks[uuid] = func() { tw.fireTimer(id, cb) }
+	tw.uuidToTask[uuid] = tw.timerTasks[id]
 
-	tw.mu.Lock()
-	tw.timerTasks[id] = task
+	tw.levels[levelIndex].slots[slot] = append(tw.levels[levelIndex].slots[slot], TaskEntry{
+		Uuid:       uuid,
+		ExpireTime: deadline,
+		TimeoutMs:  timeoutMs,
+	})
+	tw.taskLocation[uuid] = taskLocationKey(levelIndex, slot)
 	tw.mu.Unlock()
 
-	go func() {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			tw.mu.Lock()
-			t, exists := tw.timerTasks[id]
-			if exists && !t.Cancelled {
-				delete(tw.timerTasks, id)
-				tw.mu.Unlock()
-				cb()
-			} else {
-				tw.mu.Unlock()
-			}
-		case <-tw.stopCh:
-			return
+	common.LogDebug("AddTaskAt registered on wheel", "timer_id", id, "delay_ms", delay.Milliseconds())
+	return id
+}
+
+// fireTimer 在时间轮 tick 里被调用：执行一次回调，并在任务仍存在时清掉记录。
+func (tw *TimingWheel) fireTimer(id TimerId, cb func()) {
+	tw.mu.Lock()
+	_, exists := tw.timerTasks[id]
+	if exists {
+		delete(tw.timerTasks, id)
+	}
+	uuid := timerUuid(id)
+	delete(tw.callbacks, uuid)
+	delete(tw.uuidToTask, uuid)
+	tw.mu.Unlock()
+	if exists && cb != nil {
+		safeInvoke(cb)
+	}
+}
+
+// timerUuid 把 TimerId 映射成槽位系统使用的 uuid 键。
+//
+// 两套系统（TimerId 与 uuid 字符串）共用一个轮子：TimerId 是对外 API，
+// uuid 是槽位索引键。用固定前缀避免与用户自己 AddTask 传入的 uuid 冲突。
+func timerUuid(id TimerId) string {
+	return fmt.Sprintf("tw-timer-%d", uint64(id))
+}
+
+// safeInvoke 执行用户回调并吞掉 panic——用户的 bug 不该掀翻 tick 循环。
+func safeInvoke(cb func()) {
+	if cb == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			common.LogError("TimingWheel callback panicked", "panic", r)
 		}
 	}()
-
-	common.LogDebug("AddTaskAt registered", "timer_id", id, "delay_ms", delay.Milliseconds())
-	return id
+	cb()
 }
 
 // CancelTask 取消先前调度的定时器。
@@ -350,13 +315,20 @@ func (tw *TimingWheel) CancelTask(id TimerId) bool {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
 
-	if task, exists := tw.timerTasks[id]; exists {
-		task.Cancelled = true
-		delete(tw.timerTasks, id)
-		common.LogDebug("Timer task cancelled", "timer_id", id)
-		return true
+	task, exists := tw.timerTasks[id]
+	if !exists {
+		return false
 	}
-	return false
+	task.Cancelled = true
+	delete(tw.timerTasks, id)
+
+	uuid := timerUuid(id)
+	delete(tw.taskLocation, uuid)
+	delete(tw.callbacks, uuid)
+	delete(tw.uuidToTask, uuid)
+
+	common.LogDebug("Timer task cancelled", "timer_id", id)
+	return true
 }
 
 // AddRepeatedTask 调度一个回调以固定间隔重复执行。
@@ -383,53 +355,81 @@ func (tw *TimingWheel) AddRepeatedTask(initialDelayMs uint32, intervalMs uint32,
 		common.LogWarn("TimingWheel not running, cannot add repeated task")
 		return InvalidTimerId
 	}
+	// 与 C++ 侧语义一致：interval <= 0 的重复任务没有意义，重排逻辑会把它
+	// 夹到 1ms，从而变成一条永不停止的忙循环。宁可明确拒绝。
+	if intervalMs == 0 {
+		common.LogWarn("AddRepeatedTask rejected: interval must be > 0")
+		return InvalidTimerId
+	}
 
 	id := TimerId(tw.nextTimerId.Add(1))
+	uuid := timerUuid(id)
+
+	tw.mu.Lock()
+	if len(tw.levels) == 0 {
+		tw.mu.Unlock()
+		common.LogWarn("TimingWheel has no levels, cannot add repeated task")
+		return InvalidTimerId
+	}
 	task := &TimerTask{
 		Id:          id,
 		Callback:    cb,
 		IntervalMs:  intervalMs,
 		IsRepeating: true,
+		ExpireTime:  time.Now().Add(time.Duration(initialDelayMs) * time.Millisecond),
 	}
-
-	tw.mu.Lock()
 	tw.timerTasks[id] = task
+	tw.uuidToTask[uuid] = task
+	tw.callbacks[uuid] = func() { tw.fireRepeated(id, cb, intervalMs) }
+
+	delayMs := initialDelayMs
+	if delayMs == 0 {
+		delayMs = 1
+	}
+	levelIndex := tw.selectLevel(delayMs)
+	slot := tw.calculateSlot(levelIndex, delayMs)
+	tw.levels[levelIndex].slots[slot] = append(tw.levels[levelIndex].slots[slot], TaskEntry{
+		Uuid:       uuid,
+		ExpireTime: task.ExpireTime,
+		TimeoutMs:  delayMs,
+	})
+	tw.taskLocation[uuid] = taskLocationKey(levelIndex, slot)
 	tw.mu.Unlock()
 
-	go func() {
-		if initialDelayMs > 0 {
-			timer := time.NewTimer(time.Duration(initialDelayMs) * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-tw.stopCh:
-				timer.Stop()
-				return
-			}
-		}
-
-		for {
-			tw.mu.Lock()
-			t, exists := tw.timerTasks[id]
-			if !exists || t.Cancelled {
-				tw.mu.Unlock()
-				return
-			}
-			tw.mu.Unlock()
-
-			cb()
-
-			timer := time.NewTimer(time.Duration(intervalMs) * time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-tw.stopCh:
-				timer.Stop()
-				return
-			}
-		}
-	}()
-
-	common.LogDebug("AddRepeatedTask registered", "timer_id", id, "initial_delay", initialDelayMs, "interval", intervalMs)
+	common.LogDebug("AddRepeatedTask registered on wheel", "timer_id", id, "initial_delay", initialDelayMs, "interval", intervalMs)
 	return id
+}
+
+// fireRepeated 执行一次重复任务并把它按 interval 重新排进时间轮。
+func (tw *TimingWheel) fireRepeated(id TimerId, cb func(), intervalMs uint32) {
+	tw.mu.Lock()
+	task, exists := tw.timerTasks[id]
+	if !exists || task.Cancelled {
+		uuid := timerUuid(id)
+		delete(tw.callbacks, uuid)
+		delete(tw.uuidToTask, uuid)
+		tw.mu.Unlock()
+		return
+	}
+	if len(tw.levels) > 0 {
+		ms := intervalMs
+		if ms == 0 {
+			ms = 1
+		}
+		levelIndex := tw.selectLevel(ms)
+		slot := tw.calculateSlot(levelIndex, ms)
+		uuid := timerUuid(id)
+		task.ExpireTime = time.Now().Add(time.Duration(ms) * time.Millisecond)
+		tw.levels[levelIndex].slots[slot] = append(tw.levels[levelIndex].slots[slot], TaskEntry{
+			Uuid:       uuid,
+			ExpireTime: task.ExpireTime,
+			TimeoutMs:  ms,
+		})
+		tw.taskLocation[uuid] = taskLocationKey(levelIndex, slot)
+	}
+	tw.mu.Unlock()
+
+	safeInvoke(cb)
 }
 
 // Stop 优雅地关闭时间轮。
@@ -448,6 +448,8 @@ func (tw *TimingWheel) Stop() {
 	defer tw.mu.Unlock()
 	tw.taskLocation = make(map[string]string)
 	tw.timerTasks = make(map[TimerId]*TimerTask)
+	tw.callbacks = make(map[string]func())
+	tw.uuidToTask = make(map[string]*TimerTask)
 	tw.levels = nil
 	tw.initialized.Store(false)
 
@@ -478,6 +480,17 @@ func (tw *TimingWheel) calculateSlot(levelIndex int, timeoutMs uint32) uint32 {
 }
 
 // tickLoop 是推进时间轮的主循环。
+//
+// 使用**时间基准 + 补帧**，而不是裸 time.NewTicker。
+//
+// Go 文档对 NewTicker 的说明是 "The ticker will drop ticks to make up for
+// slow receivers"。进程被冻结 6 秒后，ticker 只会补发 1 个 tick，其余格子
+// 要等一整圈才轮到 —— 实测 SIGSTOP 6 秒后，40 个 100~4000ms 的定时器
+// 只触发了 12 个；而 C++ 侧用 `while (last_tick + tick <= now) Cascade()`
+// 逐格补推，同样场景 40/40 全部补齐。
+//
+// 这里改成"算差多少格就推进多少格"，并设上限避免长时间冻结后补几十万格
+// 把 CPU 打满（C++ 侧也建议加同样的上限）。
 func (tw *TimingWheel) tickLoop() {
 	defer tw.wg.Done()
 
@@ -488,8 +501,9 @@ func (tw *TimingWheel) tickLoop() {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
-	common.LogInfo("TimingWheel tick loop started")
+	common.LogInfo("TimingWheel tick loop started", "tick", tickInterval)
 
+	lastTick := time.Now()
 	for {
 		select {
 		case <-tw.stopCh:
@@ -498,16 +512,36 @@ func (tw *TimingWheel) tickLoop() {
 			if tw.stopped.Load() {
 				return
 			}
-			tw.tick()
+			now := time.Now()
+			missed := int(now.Sub(lastTick) / tickInterval)
+			if missed < 1 {
+				missed = 1
+			}
+			if missed > maxCatchUpTicks {
+				common.LogWarn("TimingWheel fell behind, clamping catch-up",
+					"missed", missed, "applied", maxCatchUpTicks)
+				missed = maxCatchUpTicks
+			}
+			for i := 0; i < missed; i++ {
+				tw.tick()
+			}
+			lastTick = now
 		}
 	}
 }
 
+// maxCatchUpTicks 是单次补帧的上限
+//
+// base_tick=200ms 时 1000 格 = 200 秒跨度。超过这个量说明进程被冻结了很久，
+// 与其补几万格把 CPU 打满，不如告警并跳过错过的部分——定时器本来就该
+// 在恢复后尽快触发，而不是逐格重放历史。
+const maxCatchUpTicks = 1000
+
 // tick 将时间轮推进一个刻度并处理到期任务。
 func (tw *TimingWheel) tick() {
-	// 持锁推进所有层级并收集已到期任务；用户回调（onExpiredFunc/onExpiredFuture）
-	// 必须在释放锁之后执行，否则回调内任何对时间轮的写操作（AddTask/RemoveTask/
-	// AddTaskAt）会因 sync.Mutex 不可重入而自死锁（G-3）。
+	// 持锁推进所有层级并收集已到期任务；用户回调必须在释放锁之后执行，
+	// 否则回调内任何对时间轮的写操作（AddTaskAt/CancelTask）会因
+	// sync.Mutex 不可重入而自死锁
 	var expired []TaskEntry
 
 	tw.mu.Lock()
@@ -528,16 +562,15 @@ func (tw *TimingWheel) tick() {
 	}
 	tw.mu.Unlock()
 
-	// 锁外分发到期回调，避免死锁。
+	// 锁外分发到期回调，避免死锁。所有存活任务都来自 AddTaskAt /
+	// AddRepeatedTask，回调存放在 callbacks[uuid]；取消/竞态导致回调缺失时
+	// 直接跳过该条目。
 	for _, entry := range expired {
-		if entry.Type == TaskTypeFuture {
-			if tw.onExpiredFuture != nil {
-				tw.onExpiredFuture(entry.Uuid)
-			}
-		} else {
-			if tw.onExpiredFunc != nil {
-				tw.onExpiredFunc(entry.Uuid)
-			}
+		tw.mu.Lock()
+		cb, hasCb := tw.callbacks[entry.Uuid]
+		tw.mu.Unlock()
+		if hasCb {
+			safeInvoke(cb)
 		}
 	}
 }

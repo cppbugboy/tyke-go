@@ -1,3 +1,7 @@
+// 请求存根表（stub）测试。
+//
+// 覆盖回调/ future 的注册与执行、超时清理、显式删除、满通道丢弃、
+// 以及回调 panic 被隔离不影响存根表的一致性。
 package core
 
 import (
@@ -63,7 +67,7 @@ func TestRequestStub_Future_SetAndConsume(t *testing.T) {
 	resp.metadata.SetMsgUUID("uuid-fut")
 	resp.SetResult(int(common.StatusSuccess), "OK")
 
-	// R2：RequestStubSetFuture 无返回值，投递成功即消费。
+	// RequestStubSetFuture 无返回值，投递成功即消费。
 	RequestStubSetFuture(resp)
 
 	got := <-ch
@@ -102,8 +106,6 @@ func TestRequestStub_DeleteFuture(t *testing.T) {
 	}
 }
 
-// TestRequestStub_FullChannel_DropsResponse 验证 R2 行为：
-// 通道满时 RequestStubSetFuture 丢弃响应（对象由 GC 管理，无 double-release 风险）。
 func TestRequestStub_FullChannel_DropsResponse(t *testing.T) {
 	// 缓冲 1 已满的通道
 	ch := make(chan *Response, 1)
@@ -117,4 +119,27 @@ func TestRequestStub_FullChannel_DropsResponse(t *testing.T) {
 
 	// 通道满：不投递、不 panic；响应由 GC 回收。
 	RequestStubSetFuture(resp)
+}
+
+// TestStubCallbackPanicIsContained 验证用户回调 panic 不会掀翻调用线程。
+func TestStubCallbackPanicIsContained(t *testing.T) {
+	const uuid = "panic-uuid-0000"
+	ran := false
+	RequestStubAddFunc(uuid, func(*Response) {
+		ran = true
+		panic("boom from user callback")
+	}, 5000)
+
+	resp := NewResponse()
+	resp.SetMsgUUID(uuid)
+
+	// 不得 panic 到调用方。
+	RequestStubExecFunc(resp)
+
+	if !ran {
+		t.Fatal("callback was not invoked")
+	}
+	// 条目必须已被摘除（panic 之前已 delete，不能重复执行）。
+	RequestStubAddFunc(uuid, func(*Response) { t.Error("stale entry executed twice") }, 5000)
+	RequestStubDeleteFunc(uuid)
 }

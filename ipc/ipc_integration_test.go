@@ -120,7 +120,7 @@ func TestIPCIntegration_EchoRoundTrip(t *testing.T) {
 			if r := conn.ReadLoop(func(data []byte) bool {
 				recv = data
 				return true
-			}, 15000); !r.HasValue() {
+			}, 15000); r.Status() != ReadLoopStoppedByCallback {
 				t.Fatalf("read failed: %s", r.Err)
 			}
 
@@ -157,7 +157,7 @@ func TestIPCIntegration_EmptyMessage(t *testing.T) {
 	if r := conn.ReadLoop(func(data []byte) bool {
 		recv = data
 		return true
-	}, 5000); !r.HasValue() {
+	}, 5000); r.Status() != ReadLoopStoppedByCallback {
 		t.Fatalf("read failed: %s", r.Err)
 	}
 
@@ -209,7 +209,7 @@ func TestIPCIntegration_ConcurrentClients(t *testing.T) {
 			if r := conn.ReadLoop(func(data []byte) bool {
 				recv = data
 				return true
-			}, 30000); !r.HasValue() {
+			}, 30000); r.Status() != ReadLoopStoppedByCallback {
 				atomic.AddInt32(&failures, 1)
 				t.Errorf("client %d read failed: %s", c, r.Err)
 				return
@@ -246,7 +246,7 @@ func TestIPCIntegration_ServerRestartReconnect(t *testing.T) {
 		t.Fatalf("first write failed: %s", r.Err)
 	}
 	var recv1 []byte
-	if r := conn.ReadLoop(func(data []byte) bool { recv1 = data; return true }, 5000); !r.HasValue() {
+	if r := conn.ReadLoop(func(data []byte) bool { recv1 = data; return true }, 5000); r.Status() != ReadLoopStoppedByCallback {
 		t.Fatalf("first read failed: %s", r.Err)
 	}
 	if string(recv1) != string(msg1) {
@@ -272,7 +272,7 @@ func TestIPCIntegration_ServerRestartReconnect(t *testing.T) {
 		t.Fatalf("second write failed: %s", r.Err)
 	}
 	var recv2 []byte
-	if r := conn2.ReadLoop(func(data []byte) bool { recv2 = data; return true }, 5000); !r.HasValue() {
+	if r := conn2.ReadLoop(func(data []byte) bool { recv2 = data; return true }, 5000); r.Status() != ReadLoopStoppedByCallback {
 		t.Fatalf("second read failed: %s", r.Err)
 	}
 	if string(recv2) != string(msg2) {

@@ -31,10 +31,6 @@ func (f *ResponseFuture) GetResponse() *Response {
 
 // GetResponseWithTimeout 阻塞直到收到响应或指定的超时时间到期。
 // 超时时返回错误。
-//
-// R2 重构：对象由 GC 管理，不再有 Release() 归还语义。
-// 超时瞬间若有响应已投递到通道，此处非阻塞取出丢弃（GC 回收），
-// 避免响应对象在通道中无人消费。
 func (f *ResponseFuture) GetResponseWithTimeout(timeoutMs uint32) (*Response, error) {
 	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
 	defer timer.Stop()
@@ -43,13 +39,12 @@ func (f *ResponseFuture) GetResponseWithTimeout(timeoutMs uint32) (*Response, er
 		return resp, nil
 	case <-timer.C:
 		common.LogWarn("GetResponse timeout", "msg_uuid", f.msgUuid, "timeout", timeoutMs)
-		// 竞态排空:在超时触发瞬间,可能已有响应被投递到通道(服务端在这个
-		// 窗口内完成处理)。非阻塞取出并丢弃,避免响应对象悬在通道中不被消费。
+		// 竞态排空：超时触发的同一瞬间可能已有一条响应被投递进通道
+		// （服务端恰好在窗口内完成处理）。非阻塞取出并丢弃，避免响应对象
+		// 悬在通道里无人消费（投递时 stub 条目已删除，不会二次投递）。
 		select {
-		case r := <-f.ch:
-			if r != nil {
-				// 对象由 GC 管理,无需归还对象池。
-			}
+		case <-f.ch:
+			// GC 回收；无需对象池归还。
 		default:
 		}
 		return nil, fmt.Errorf("GetResponse timeout for msg_uuid=%s after %dms", f.msgUuid, timeoutMs)

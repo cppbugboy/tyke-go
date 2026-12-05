@@ -23,6 +23,62 @@ func NewIPCServer() *IPCServer {
 	return &IPCServer{impl: createServerImpl()}
 }
 
+// optionSetter 返回平台实现的能力视图
+//
+// 用类型断言而不是把方法塞进 Server 接口：第三方实现 Server 时不应因为
+// 多出可选方法而编译失败。
+func (s *IPCServer) optionSetter() (OptionSetter, bool) {
+	setter, ok := s.impl.(OptionSetter)
+	return setter, ok
+}
+
+// SetOptions 设置服务端参数，须在 Start 前调用。
+func (s *IPCServer) SetOptions(opts ServerOptions) {
+	if setter, ok := s.optionSetter(); ok {
+		setter.SetOptions(opts)
+		return
+	}
+	common.LogWarn("Server implementation does not support SetOptions, ignored")
+}
+
+// GetOptions 读取当前服务端参数
+func (s *IPCServer) GetOptions() ServerOptions {
+	if setter, ok := s.optionSetter(); ok {
+		return setter.GetOptions()
+	}
+	return DefaultServerOptions()
+}
+
+// SetConnectedCallback 注册连接建立回调
+func (s *IPCServer) SetConnectedCallback(cb func(ClientId)) {
+	if setter, ok := s.optionSetter(); ok {
+		setter.SetConnectedCallback(cb)
+		return
+	}
+	common.LogWarn("Server implementation does not support SetConnectedCallback, ignored")
+}
+
+// SetDisconnectedCallback 注册连接断开回调
+//
+// 语义与 C++ 完全一致：连接被销毁后触发，主动 Stop() 也会为每个存量连接
+// 触发一次。这是上层清理"连接绑定状态"的唯一可靠时机。
+func (s *IPCServer) SetDisconnectedCallback(cb func(ClientId)) {
+	if setter, ok := s.optionSetter(); ok {
+		setter.SetDisconnectedCallback(cb)
+		return
+	}
+	common.LogWarn("Server implementation does not support SetDisconnectedCallback, ignored")
+}
+
+// SetCredentialsCallback 注册对端身份回调
+func (s *IPCServer) SetCredentialsCallback(cb func(ClientId, PeerCredentials)) {
+	if setter, ok := s.optionSetter(); ok {
+		setter.SetCredentialsCallback(cb)
+		return
+	}
+	common.LogWarn("Server implementation does not support SetCredentialsCallback, ignored")
+}
+
 // Start 启动 IPC 服务器监听指定名称。回调函数在
 // 从客户端收到每条完整消息时被调用。
 func (s *IPCServer) Start(serverName string, callback ServerRecvDataCallback) common.BoolResult {

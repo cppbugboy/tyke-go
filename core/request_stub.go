@@ -11,11 +11,23 @@ import (
 	"tyke-go/common"
 )
 
+// StubOwner 标识存根条目的归属者
+//
+// 用 ipc.ClientId 的底层类型而不是直接引用 ipc 包：request_stub 属于 core 层，
+// 反过来依赖 ipc 会形成 core -> ipc -> core 的循环。0 表示"无归属"，
+// 行为与引入归属概念之前完全一致。
+type StubOwner = uint64
+
+// NoOwner 表示该条目不属于任何连接（进程级全局条目）。
+const NoOwner StubOwner = 0
+
 // futureEntry 跟踪一个等待中的 Future 响应通道。
 type futureEntry struct {
 	ch        chan *Response
 	createdAt time.Time
 	timeoutMs uint32
+	// owner 是该条目归属的连接NoOwner 表示不参与按连接回收。
+	owner StubOwner
 }
 
 // funcEntry 跟踪一个等待中的异步回调函数。
@@ -23,6 +35,8 @@ type funcEntry struct {
 	fn        func(*Response)
 	createdAt time.Time
 	timeoutMs uint32
+	// owner 语义同 futureEntry.owner。
+	owner StubOwner
 }
 
 var (
@@ -34,19 +48,23 @@ var (
 
 // RequestStubAddFuture 为指定的消息 UUID 注册一个 Future 通道。
 // 过期清理统一由 framework 的周期扫描任务（RequestStubCleanupExpiredFutures）驱动，
-// 不再为每个条目单独注册时间轮任务（与 C++ 端 stub 清理机制对齐，见 C-1/G-9）。
+// 不再为每个条目单独注册时间轮任务
 func RequestStubAddFuture(uuid string, ch chan *Response, timeoutMs uint32) {
+	RequestStubAddFutureWithOwner(uuid, ch, timeoutMs, NoOwner)
+}
+
+// RequestStubAddFutureWithOwner 与 RequestStubAddFuture 相同，但显式声明归属者
+//
+// 有归属的条目在连接断开时可被 RequestStubDeleteByOwner 一次性回收，
+// 不必等 30s 超时——这对"客户端崩溃后服务端清理它的 pending"是必需的。
+func RequestStubAddFutureWithOwner(uuid string, ch chan *Response, timeoutMs uint32, owner StubOwner) {
 	uuidFutureMapMu.Lock()
-	uuidFutureMap[uuid] = futureEntry{ch: ch, createdAt: time.Now(), timeoutMs: timeoutMs}
+	uuidFutureMap[uuid] = futureEntry{ch: ch, createdAt: time.Now(), timeoutMs: timeoutMs, owner: owner}
 	uuidFutureMapMu.Unlock()
-	common.LogDebug("Future entry added", "uuid", uuid, "timeout", timeoutMs)
+	common.LogDebug("Future entry added", "uuid", uuid, "timeout", timeoutMs, "owner", owner)
 }
 
 // RequestStubSetFuture 通过在其通道上发送响应来解析等待中的 Future。
-//
-// R2 重构：对象由 GC 管理，不再有所有权转移语义。
-// 通道满（cap=1）时响应被丢弃并记录警告——通道容量为 1，
-// 仅当消费者已超时退出后才可能满，此时响应确实无处可去。
 func RequestStubSetFuture(response *Response) {
 	var extractedCh chan *Response
 	found := false
@@ -73,16 +91,30 @@ func RequestStubSetFuture(response *Response) {
 }
 
 // RequestStubAddFunc 为指定的消息 UUID 注册一个回调函数。
-// 过期清理统一由 framework 的周期扫描任务（RequestStubCleanupExpiredFuncs）驱动（见 C-1/G-9）。
+// 过期清理统一由 framework 的周期扫描任务（RequestStubCleanupExpiredFuncs）驱动
 func RequestStubAddFunc(uuid string, fn func(*Response), timeoutMs uint32) {
-	uuidFuncMapMu.Lock()
-	uuidFuncMap[uuid] = funcEntry{fn: fn, createdAt: time.Now(), timeoutMs: timeoutMs}
-	uuidFuncMapMu.Unlock()
-	common.LogDebug("Callback entry added", "uuid", uuid, "timeout", timeoutMs)
+	RequestStubAddFuncWithOwner(uuid, fn, timeoutMs, NoOwner)
 }
 
-// RequestStubExecFunc 为响应的消息 UUID 执行已注册的回调函数。
-// 回调函数获得响应的只读访问权。R2：对象由 GC 管理，无手动归还。
+// RequestStubAddFuncWithOwner 与 RequestStubAddFunc 相同，但显式声明归属者
+func RequestStubAddFuncWithOwner(uuid string, fn func(*Response), timeoutMs uint32, owner StubOwner) {
+	uuidFuncMapMu.Lock()
+	uuidFuncMap[uuid] = funcEntry{fn: fn, createdAt: time.Now(), timeoutMs: timeoutMs, owner: owner}
+	uuidFuncMapMu.Unlock()
+	common.LogDebug("Callback entry added", "uuid", uuid, "timeout", timeoutMs, "owner", owner)
+}
+
+// safeInvokeStub 执行用户注册的回调，并把 panic 收敛在本函数内。
+func safeInvokeStub(fn func(*Response), response *Response, context string) {
+	defer func() {
+		if r := recover(); r != nil {
+			common.LogError("Stub callback panicked", "context", context,
+				"msg_uuid", response.GetMsgUUID(), "panic", r)
+		}
+	}()
+	fn(response)
+}
+
 func RequestStubExecFunc(response *Response) {
 	var extractedFn func(*Response)
 	found := false
@@ -99,7 +131,7 @@ func RequestStubExecFunc(response *Response) {
 
 	if found {
 		common.LogDebug("Executing callback for response", "uuid", response.GetMsgUUID())
-		extractedFn(response)
+		safeInvokeStub(extractedFn, response, "exec_func")
 	}
 }
 
@@ -127,7 +159,7 @@ func RequestStubCleanupExpiredFuture(uuid string) {
 
 	uuidFutureMapMu.Lock()
 	if entry, ok := uuidFutureMap[uuid]; ok {
-		// 仅当条目仍确实过期时才删除（G-M3）：扫描与删除之间可能被
+		// 仅当条目仍确实过期时才删除：扫描与删除之间可能被
 		// RequestStubSetFuture 新设同 UUID 条目（超时竞态），重查过期性
 		// 可避免误删一条刚注册的条目。
 		if time.Since(entry.createdAt) >= time.Duration(entry.timeoutMs)*time.Millisecond {
@@ -161,7 +193,7 @@ func RequestStubCleanupExpiredFunc(uuid string) {
 
 	uuidFuncMapMu.Lock()
 	if entry, ok := uuidFuncMap[uuid]; ok {
-		// 同上:重查条目是否仍过期,避免误删扫描后新注册的同 UUID 条目(G-M3)。
+		// 同上:重查条目是否仍过期,避免误删扫描后新注册的同 UUID 条目
 		if time.Since(entry.createdAt) >= time.Duration(entry.timeoutMs)*time.Millisecond {
 			extractedFn = entry.fn
 			delete(uuidFuncMap, uuid)
@@ -177,13 +209,10 @@ func RequestStubCleanupExpiredFunc(uuid string) {
 		timeoutResp := NewResponse()
 		timeoutResp.SetMsgUUID(uuid)
 		timeoutResp.SetResult(int(common.StatusTimeout), "func callback timeout")
-		extractedFn(timeoutResp)
+		safeInvokeStub(extractedFn, timeoutResp, "cleanup_expired_func")
 	}
 }
 
-// RequestStubCleanupExpiredFutures 扫描所有 Future 条目并清理过期的条目。
-// 为避免 G-M3 的 TOCTOU：每个过期条目的"验证仍过期 + 删除 + 取通道"在
-// 同一次持锁内完成，此处仅负责收集候选 UUID（先解引用再去调用，见下）。
 func RequestStubCleanupExpiredFutures() {
 	now := time.Now()
 	var expired []string
@@ -223,11 +252,100 @@ func RequestStubCleanupExpiredFuncs() {
 	}
 }
 
+// RequestStubDeleteByOwner 回收某个连接名下的全部存根条目
+//
+// 语义与 C++ 侧 tyke::stub::DeleteByOwner 严格一致：
+//   - Future 条目：以 StatusPeerDisconnected 的响应写入通道，唤醒等待方。
+//     这一点是关键——若直接删除通道，等待方会永远阻塞在 <-ch 上；
+//   - 回调条目：直接删除（它没有"等待方"，通知一个回调说明对端已断
+//     反而会让上层误以为收到业务响应）。
+//
+// 收集候选与删除分两次持锁：删除动作里会向通道发送，持锁发送可能与
+// 消费者形成锁序问题，因此在锁外完成。
+func RequestStubDeleteByOwner(owner StubOwner) (deleted int) {
+	if owner == NoOwner {
+		// NoOwner 的条目不属于任何连接，按连接回收不应波及它们。
+		return 0
+	}
+
+	var futureUUIDs []string
+	var futureChans []chan *Response
+
+	uuidFutureMapMu.Lock()
+	for uuid, entry := range uuidFutureMap {
+		if entry.owner == owner {
+			futureUUIDs = append(futureUUIDs, uuid)
+			futureChans = append(futureChans, entry.ch)
+			delete(uuidFutureMap, uuid)
+		}
+	}
+	uuidFutureMapMu.Unlock()
+
+	for i, ch := range futureChans {
+		resp := NewResponse()
+		resp.SetMsgUUID(futureUUIDs[i])
+		resp.SetResult(int(common.StatusPeerDisconnected), "peer disconnected")
+		select {
+		case ch <- resp:
+		default:
+			common.LogWarn("Future channel full on owner cleanup, dropping", "uuid", futureUUIDs[i])
+		}
+	}
+
+	var funcUUIDs []string
+	uuidFuncMapMu.Lock()
+	for uuid, entry := range uuidFuncMap {
+		if entry.owner == owner {
+			funcUUIDs = append(funcUUIDs, uuid)
+			delete(uuidFuncMap, uuid)
+		}
+	}
+	uuidFuncMapMu.Unlock()
+
+	deleted = len(futureChans) + len(funcUUIDs)
+	if deleted > 0 {
+		common.LogInfo("Stub entries reclaimed by owner",
+			"owner", owner, "futures", len(futureChans), "funcs", len(funcUUIDs))
+	}
+	return deleted
+}
+
+// RequestStubPendingCount 返回当前存根条目总数
+func RequestStubPendingCount() int {
+	uuidFutureMapMu.Lock()
+	n := len(uuidFutureMap)
+	uuidFutureMapMu.Unlock()
+
+	uuidFuncMapMu.Lock()
+	n += len(uuidFuncMap)
+	uuidFuncMapMu.Unlock()
+	return n
+}
+
+// RequestStubPendingCountByOwner 返回某个归属者名下的存根条目数
+func RequestStubPendingCountByOwner(owner StubOwner) int {
+	uuidFutureMapMu.Lock()
+	n := 0
+	for _, entry := range uuidFutureMap {
+		if entry.owner == owner {
+			n++
+		}
+	}
+	uuidFutureMapMu.Unlock()
+
+	uuidFuncMapMu.Lock()
+	for _, entry := range uuidFuncMap {
+		if entry.owner == owner {
+			n++
+		}
+	}
+	uuidFuncMapMu.Unlock()
+	return n
+}
+
 // RequestStubExecFuncOrSetFuture 依次尝试在回调表和 Future 表中
 // 匹配响应的 UUID。如果找到匹配则返回 true。
 // 在响应路由器没有匹配路由时作为回退方案使用。
-//
-// R2 重构：返回值仅保留 matched（对象由 GC 管理，无所有权转移）。
 func RequestStubExecFuncOrSetFuture(response *Response) (matched bool) {
 	uuid := response.GetMsgUUID()
 
@@ -238,7 +356,7 @@ func RequestStubExecFuncOrSetFuture(response *Response) (matched bool) {
 		uuidFuncMapMu.Unlock()
 
 		common.LogDebug("Executing fallback func for response", "uuid", uuid)
-		extractedFn(response)
+		safeInvokeStub(extractedFn, response, "exec_func_or_set_future")
 		return true
 	}
 	uuidFuncMapMu.Unlock()

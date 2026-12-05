@@ -11,6 +11,9 @@ const (
 	MsgBatch        byte = 0x05
 
 	MaxFramePayloadLen uint32 = 1 * 1024 * 1024 // 1MB
+	// FrameHeaderSize 是帧头长度（5B: total_len[4] + frame_type[1]）。
+	// 注意与 FragmentHeaderSize 区分：后者是分片载荷内部的前缀。
+	FrameHeaderSize    uint32 = 5
 	FragmentChunkSize  uint32 = 64 * 1024
 	FragmentHeaderSize uint32 = 8
 	// MaxMessageSize 限制分片重组后的逻辑消息总大小，防止恶意 totalSize 触发 OOM。
@@ -41,7 +44,7 @@ func BuildFrame(frameType byte, payload []byte) []byte {
 
 // ExtractFrame 从 buffer 起始处提取一帧，返回帧类型与载荷，并从 buffer 移除已提取数据。
 //
-// 损坏帧头的恢复策略（与 C++ 端 FrameParser::ExtractFrame 严格一致，见 X2）：
+// 损坏帧头的恢复策略：
 // 当 total_len 超出合法范围时，仅丢弃已确认无效的 4 字节帧头，保留后续数据。
 // 调用方（ReadLoop / processFrames）在收到错误后会重试提取，从而恢复坏帧之后的
 // 合法帧，而不是把整个缓冲区（可能含多条合法帧）一并丢弃。
@@ -136,11 +139,26 @@ func BuildBatchPayload(msgs [][]byte) ([]byte, error) {
 	if len(msgs) == 0 || len(msgs) > MaxBatchCount {
 		return nil, fmt.Errorf("invalid batch count: %d (must be in [1, %d])", len(msgs), MaxBatchCount)
 	}
-	var out []byte
+	// 先累计总长，再决定是否构建。只校验"每条 ≤ 1MB"和"条数 ≤ 1024"
+	// 是不够的：1024 × 1MB = 1GB 的批量帧，帧头 total_len 会远超
+	// MaxFramePayloadLen，接收端 ExtractFrame 判为坏帧后**只丢 4 字节**，
+	// 剩下 ~1GB 的帧体被当成新帧解析 —— 流永久失步。
+	//
+	// 实测 8 条 × 1MB 就已经产出 total_len=8388614 的超限帧（上限 1048577）。
+	total := 0
 	for _, m := range msgs {
 		if len(m) == 0 || uint32(len(m)) > MaxMessageSize {
 			return nil, fmt.Errorf("invalid batch sub-message size: %d", len(m))
 		}
+		total += 4 + len(m)
+	}
+	if uint32(total) > MaxFramePayloadLen {
+		return nil, fmt.Errorf("batch total size %d exceeds frame payload limit %d",
+			total, MaxFramePayloadLen)
+	}
+
+	out := make([]byte, 0, total)
+	for _, m := range msgs {
 		encodeU32(uint32(len(m)), &out)
 		out = append(out, m...)
 	}

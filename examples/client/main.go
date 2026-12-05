@@ -227,7 +227,7 @@ func demoSendAsyncWithFuture() {
 		fmt.Println("Future 未返回响应")
 		return
 	}
-	// R2：响应由 GC 管理，无需归还对象池。
+	// 响应由 GC 管理，无需归还对象池。
 	printAsyncResponse(response, "SendAsyncWithFuture")
 }
 

@@ -5,7 +5,7 @@
 //
 // 用法（配合 C++ 大消息测试客户端）：
 //  1. 启动本 Go 回声服务端（默认监听名 "large_transfer_test"）：
-//     go run ./cmd/crosslang_test/go_large_echo_server.go [服务名]
+//     go run ./cmd/crosslang_test/go_large_echo_server [服务名]
 //  2. 运行 C++ 大消息测试客户端：
 //     large_transfer_test.exe cpp-client [服务名]
 //

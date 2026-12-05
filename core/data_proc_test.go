@@ -1,3 +1,8 @@
+// 协议编解码测试。
+//
+// 覆盖：协议头 28 字节布局、请求/响应的编码-解码往返、
+// 魔数错误、元数据超限、元数据非法 JSON、内容超限等拒绝路径，
+// 以及默认模块名是否被应用到出站请求。
 package core
 
 import (
@@ -102,7 +107,7 @@ func TestDecode_MagicMismatch(t *testing.T) {
 	if DecodeRequest(data, &req, &used) {
 		t.Fatal("expected decode failure on bad magic")
 	}
-	// 魔数非法:数据已确认无效,调用方应丢弃已解析的报头(X3 语义)。
+	// 魔数非法:数据已确认无效,调用方应丢弃已解析的报头
 	if used == 0 {
 		t.Fatalf("dataSize = 0 after magic mismatch, want > 0 to signal discard (X3)")
 	}
@@ -127,7 +132,7 @@ func TestDecode_MetadataTooLarge(t *testing.T) {
 	if DecodeRequest(dataVec, &decoded, &used) {
 		t.Fatal("expected decode failure for oversized metadata")
 	}
-	// 长度字段非法:数据已确认无效,丢弃整帧(X3: dataSize > 0)。
+	// 长度字段非法:数据已确认无效,丢弃整帧
 	if used == 0 {
 		t.Fatalf("dataSize = 0 for oversized metadata, want > 0 to signal discard (X3)")
 	}
@@ -135,7 +140,7 @@ func TestDecode_MetadataTooLarge(t *testing.T) {
 
 // TestDecode_MetadataInvalidJson 校验元数据 JSON 解析失败时:
 // 帧完整且长度字段合法,dataSize 必须 > 0,调用方判定"无效数据,丢弃"而非"等待更多"。
-// 与 C++ 端 DataProc::Decode 语义一致(X3)。
+// 与 C++ 端 DataProc::Decode 语义一致
 func TestDecode_MetadataInvalidJson(t *testing.T) {
 	// 构造:合法 28B 头 + 非 JSON 的 metadata 字节 + 空 content。
 	badMeta := []byte("{ this is not valid json ")
@@ -194,4 +199,27 @@ func encodeHeaderBytes(ph common.ProtocolHeader, buf *bytes.Buffer) []byte {
 	buf.Write(le)
 	off += 8
 	return buf.Bytes()
+}
+
+// TestSetModuleNameIsAppliedToOutgoingRequests 验证进程级模块名真的生效。
+func TestSetModuleNameIsAppliedToOutgoingRequests(t *testing.T) {
+	old := common.ModuleName
+	defer func() { common.ModuleName = old }()
+
+	SetModuleName("mod/svc")
+
+	r := NewRequest()
+	r.SetRoute("/m")
+	r.applyDefaultModule()
+	if got := r.GetModule(); got != "mod/svc" {
+		t.Fatalf("default module = %q, want %q", got, "mod/svc")
+	}
+
+	// 显式设置的 module 不得被覆盖。
+	r2 := NewRequest()
+	r2.SetRoute("/m").SetModule("explicit")
+	r2.applyDefaultModule()
+	if got := r2.GetModule(); got != "explicit" {
+		t.Fatalf("explicit module was overwritten: %q", got)
+	}
 }

@@ -1,13 +1,10 @@
 // Command go_batch_client 是 Tyke 批量帧（MsgBatch 0x05）跨语言互操作测试客户端。
 //
-// 构造若干条完整逻辑消息（28B 协议头 + metadata），通过 ipc.IPCClientSendBatch
-// 一次批量发送（即发即弃，不等待响应），用于对接 C++/Go 的批量回显服务端。
-//
 // 用法：
 //  1. 启动批量回显服务端（C++: batch_transfer_test.exe cpp-batch-server [服务名]
-//     或 Go: go run ./cmd/crosslang_test/go_batch_echo_server.go [服务名]）
+//     或 Go: go run ./cmd/crosslang_test/go_batch_echo_server [服务名]）
 //  2. 运行本客户端：
-//     go run ./cmd/crosslang_test/go_batch_client.go [服务名]
+//     go run ./cmd/crosslang_test/go_batch_client [服务名]
 //
 // 覆盖用例：1 条 / 3 条 / 8 条 / 100 条 / 1024 条（MaxBatchCount 上限）。
 // 服务端收到 kMsgBatch 帧后逐个回调子消息，日志输出可作为子消息条数的验证依据。

@@ -1,3 +1,7 @@
+// IPC 回显基准测试。
+//
+// 覆盖 64B / 4KB / 64KB / 256KB 四种负载的完整往返（建连、发送、服务端回显、
+// 客户端接收），同时也作为 `go test -race` 下并发路径的压力用例。
 package ipc
 
 import (
@@ -60,7 +64,7 @@ func benchEcho(b *testing.B, name string, size int) {
 		}
 		if r := conn.ReadLoop(func(data []byte) bool {
 			return true
-		}, 30000); !r.HasValue() {
+		}, 30000); r.Status() != ReadLoopStoppedByCallback {
 			b.Fatalf("read failed: %s", r.Err)
 		}
 	}

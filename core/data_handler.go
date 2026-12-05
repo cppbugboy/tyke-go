@@ -4,13 +4,15 @@
 // DataCallback parses the protocol header and dispatches to sync/async request
 // handlers, response handlers, and pub/sub handlers by message type. Timeout
 // callbacks are driven by stdlib context.WithTimeout (R3); responses are managed
-// by the GC (R2).
+// by the GC
 
 package core
 
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
@@ -42,30 +44,131 @@ func GetGlobalEventHandler() EventHandler {
 	return eventHandler
 }
 
+// replyVersionMismatch 在版本不兼容时回发一条 kVersionMismatch(14) 响应
+//
+// 元数据段始终是 JSON（版本号只约束语义，不改变 JSON 编码方式），因此仍能
+// 尽力解出 msg_uuid / async_uuid，把错误精确匹配到触发它的那次调用：
+//   - 同步请求   → 沿原连接回 kResponse
+//   - 异步请求   → 按 async_uuid 回对应的 kResponseAsync*
+//
+// 只对"请求方向"回包；响应 / 订阅 / 事件一律不回，避免回声风暴。
+// 解不出 msg_uuid 时降级为只记日志（回一条对不上号的响应没有价值）。
+func replyVersionMismatch(header common.ProtocolHeader, metadata string,
+	clientId ipc.ClientId, sendDataHandler SendDataHandler) {
+	peerVersion := header.Reserved[0]
+
+	var replyType common.MessageType
+	switch header.MsgType {
+	case common.MessageTypeRequest:
+		replyType = common.MessageTypeResponse
+	case common.MessageTypeRequestAsync:
+		replyType = common.MessageTypeResponseAsync
+	case common.MessageTypeRequestAsyncFunc:
+		replyType = common.MessageTypeResponseAsyncFunc
+	case common.MessageTypeRequestAsyncFuture:
+		replyType = common.MessageTypeResponseAsyncFuture
+	default:
+		common.LogWarn("Protocol version mismatch on non-request type, not replying",
+			"peer", peerVersion, "type", int(header.MsgType))
+		return
+	}
+
+	var payload struct {
+		MsgUUID   string `json:"msg_uuid"`
+		AsyncUUID string `json:"async_uuid"`
+	}
+	if metadata != "" {
+		if err := json.Unmarshal([]byte(metadata), &payload); err != nil {
+			common.LogWarn("Version-mismatch reply: metadata not parseable, cannot correlate", "error", err)
+		}
+	}
+	if payload.MsgUUID == "" {
+		common.LogWarn("Protocol version mismatch, no msg_uuid in metadata, cannot send correlated reply",
+			"peer", peerVersion, "local", common.ProtocolVersion)
+		return
+	}
+
+	response := NewResponse()
+	response.SetMessageType(replyType).
+		SetMsgUUID(payload.MsgUUID).
+		SetResult(int(common.StatusVersionMismatch),
+			fmt.Sprintf("protocol version mismatch: peer v%d, local v%d", peerVersion, common.ProtocolVersion))
+
+	if replyType == common.MessageTypeResponse {
+		if sendDataHandler == nil {
+			common.LogWarn("Version-mismatch reply has no send handler, dropping")
+			return
+		}
+		response.SetClientId(clientId).SetSendDataHandler(sendDataHandler)
+		if r := response.Send(); !r.HasValue() {
+			common.LogWarn("Failed to send version-mismatch response", "error", r.Err)
+		}
+		return
+	}
+	if payload.AsyncUUID == "" {
+		common.LogWarn("Version-mismatch async reply has no async_uuid, dropping", "msg_uuid", payload.MsgUUID)
+		return
+	}
+	response.SetAsyncUUID(payload.AsyncUUID)
+	if r := response.SendAsync(); !r.HasValue() {
+		common.LogWarn("Failed to send async version-mismatch response", "error", r.Err)
+	}
+}
+
 // DataCallback 是服务器接收 IPC 数据的入口点。它解析
 // 协议头，根据消息类型分发到相应的处理器，并
 // 返回已消费的字节数（如果需要更多数据则返回 nil）。
 func DataCallback(clientId ipc.ClientId, dataVec []byte, sendDataHandler SendDataHandler) *uint32 {
 	common.LogDebug("DataCallback invoked", "client_id", clientId, "data_size", len(dataVec))
 
-	if len(dataVec) <= common.ProtocolHeaderSize {
+	// SendDataHandler 是**具体函数类型**，不是
+	// 接口。调用方若传 nil 命名函数值，`sendDataHandler == nil` 为真；但
+	// 一旦被赋值进 Response 的字段，再与 nil 比较仍是 nil（具体类型不会像
+	// 接口那样出现 typed-nil 非 nil 的问题）——真正的风险是后续直接调用
+	// 空函数导致 panic。这里统一替换成"发送失败"的占位函数，版本不匹配
+	// 回复等路径就能安全地降级为丢弃，而不是崩溃。
+	if sendDataHandler == nil {
+		common.LogWarn("DataCallback called with nil send handler; replies will be dropped",
+			"client_id", clientId)
+		sendDataHandler = func(ipc.ClientId, []byte) bool { return false }
+	}
+
+	if len(dataVec) < common.ProtocolHeaderSize {
 		common.LogWarn("Data too short for protocol header, discarding", "size", len(dataVec))
 		zero := uint32(0)
 		return &zero
 	}
 
 	var header common.ProtocolHeader
-	offset := uint32(0)
-	copy(header.Magic[:], dataVec[offset:offset+4])
-	offset += 4
-	header.MsgType = common.MessageType(binary.LittleEndian.Uint32(dataVec[offset:]))
+	copy(header.Magic[:], dataVec[0:4])
+	header.MsgType = common.MessageType(binary.LittleEndian.Uint32(dataVec[4:8]))
+	for i := 0; i < 3; i++ {
+		header.Reserved[i] = binary.LittleEndian.Uint32(dataVec[8+i*4 : 12+i*4])
+	}
+	header.MetadataLen = binary.LittleEndian.Uint32(dataVec[20:24])
+	header.ContentLen = binary.LittleEndian.Uint32(dataVec[24:28])
 
 	if header.Magic != common.ProtocolMagic {
 		common.LogWarn("Protocol magic mismatch, expected=TYKE, discarding", "bytes", len(dataVec))
-		return nil
+		zero := uint32(0)
+		return &zero
 	}
 
 	common.LogDebug("Received message", "type", int(header.MsgType), "metadata_len", header.MetadataLen, "content_len", header.ContentLen)
+
+	// 版本不兼容时主动回一条 kVersionMismatch 响应，而不是静默丢帧。
+	// 判断放在解码之前：decode() 只返回 bool，无法区分"版本不兼容"与"其它失败"。
+	if !common.AcceptableProtocolVersion(header.Reserved[0]) {
+		common.LogError("Protocol version mismatch, replying kVersionMismatch",
+			"peer", header.Reserved[0], "local", common.ProtocolVersion)
+		metadata := ""
+		if header.MetadataLen > 0 && common.ProtocolHeaderSize+int(header.MetadataLen) <= len(dataVec) {
+			metadata = string(dataVec[common.ProtocolHeaderSize : common.ProtocolHeaderSize+header.MetadataLen])
+		}
+		replyVersionMismatch(header, metadata, clientId, sendDataHandler)
+		zero := uint32(0)
+		return &zero
+	}
 
 	var used uint32
 
@@ -104,8 +207,6 @@ func DataCallback(clientId ipc.ClientId, dataVec []byte, sendDataHandler SendDat
 		response := NewResponse()
 		if DecodeResponse(dataVec, response, &used) {
 			common.LogDebug("Processing async response", "route", response.GetRoute(), "msg_uuid", response.GetMsgUUID())
-			// R2 重构：对象已由 GC 管理，ResponseHandler 不再需要所有权返回语义。
-			// Future 通道成功接收响应即由消费者使用；func 回调路径无手动归还。
 			ResponseHandler(response)
 		} else {
 			if used == 0 {
@@ -168,7 +269,7 @@ func DataCallback(clientId ipc.ClientId, dataVec []byte, sendDataHandler SendDat
 
 	default:
 		common.LogWarn("Unknown message type", "type", int(header.MsgType))
-		// 未知消息类型:消息头已消费,丢弃整帧(G-M6)。返回 used = 头大小,
+		// 未知消息类型:消息头已消费,丢弃整帧返回 used = 头大小,
 		// 避免 used==0 让调用方误以为"需要更多数据"而等待下一帧。
 		discard := uint32(len(dataVec))
 		return &discard
@@ -180,10 +281,6 @@ func DataCallback(clientId ipc.ClientId, dataVec []byte, sendDataHandler SendDat
 // RequestHandler 处理同步请求。它创建响应、设置
 // 超时上下文、通过请求路由器进行分发，并将响应
 // 发送回客户端。
-//
-// R2/R3 重构：Response 由 GC 管理（NewResponse，无手动归还）；
-// 超时回调改用标准库 context.WithTimeout + goroutine 监听 ctx.Done()，
-// 替代自定义 TimerContext 的对象池生命周期。
 func RequestHandler(clientId ipc.ClientId, request *Request, sendDataHandler SendDataHandler) {
 	common.LogDebug("RequestHandler", "client_id", clientId, "route", request.GetRoute(), "msg_uuid", request.GetMsgUUID())
 
@@ -204,9 +301,6 @@ func RequestHandler(clientId ipc.ClientId, request *Request, sendDataHandler Sen
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
-	// 超时回调：到期自动发送超时响应。与旧 TimerContext.RegisterCallback
-	// 语义对齐——超时回调不应与业务响应竞争：业务已发送时 IsSent()==true，
-	// 回调内 Send() 会因 isSend CAS 失败而安全跳过。
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -286,8 +380,6 @@ func RequestHandlerAsync(request *Request) {
 // ResponseHandler 处理传入的异步响应。根据消息类型，
 // 通过响应路由器分发、执行已注册的回调、或
 // 解析等待中的 Future。
-//
-// R2 重构：不再返回所有权语义（对象由 GC 管理）。
 func ResponseHandler(response *Response) {
 	common.LogDebug("ResponseHandler", "route", response.GetRoute(), "msg_uuid", response.GetMsgUUID(), "msg_type", int(response.GetMessageType()))
 
@@ -331,7 +423,14 @@ func PubSubHandler(clientId ipc.ClientId, request *Request, sendDataHandler Send
 	ok := false
 	switch request.GetMessageType() {
 	case common.MessageTypeSubscribe:
-		ok = GetGlobalPubSub().Subscribe(topic, request.GetAsyncUUID())
+		// IPC 上收到的订阅请求几乎总是走**短命控制连接**
+		// （Request.Subscribe 用同步发送，每条请求独占一条连接、读完即关），
+		// 而真正收事件的地址是请求里的 listener async_uuid，不是这条连接。
+		// 若仍按连接回收，订阅会在 ACK 之后立刻被清掉。因此这里把该 owner
+		// 标记为"控制连接"：连接断开时订阅转为进程级而不是删除。
+		owner := SubscriberOwner(clientId)
+		GetGlobalPubSub().MarkOwnerClosed(owner)
+		ok = GetGlobalPubSub().Subscribe(topic, request.GetAsyncUUID(), owner)
 	case common.MessageTypeUnsubscribe:
 		GetGlobalPubSub().Unsubscribe(topic, request.GetAsyncUUID())
 		ok = true
@@ -370,6 +469,9 @@ func PublishHandler(request *Request, sendDataHandler SendDataHandler) {
 		ctype = ct
 	}
 
+	// 扇出说明：Go 的 SetContent 只保存切片头（不复制内容），EncodeResponse
+	// 对每帧只做协议层必需的一次拷贝；各订阅者的 event 共享同一份 content
+	// 底层数组，不会随订阅者数量产生额外的内容副本。
 	for _, subscriber := range subscribers {
 		event := NewResponse()
 		event.SetMessageType(common.MessageTypeEvent).

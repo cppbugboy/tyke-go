@@ -23,6 +23,7 @@ func NewResponseMetadata() ResponseMetadata {
 	return ResponseMetadata{MetadataBase: NewMetadataBase()}
 }
 
+// MarshalJSON 将元数据编码为协议要求的 JSON（含自定义 headers）。
 func (r ResponseMetadata) MarshalJSON() ([]byte, error) {
 	raw := map[string]any{
 		"module":       r.Module,
@@ -70,19 +71,23 @@ func (r *ResponseMetadata) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// GetStatus 返回响应状态码。
 func (r *ResponseMetadata) GetStatus() int {
 	return r.Status
 }
 
+// SetStatus 设置响应状态码，并返回 r 以支持链式调用。
 func (r *ResponseMetadata) SetStatus(status int) *ResponseMetadata {
 	r.Status = status
 	return r
 }
 
+// GetReason 返回状态原因文本。
 func (r *ResponseMetadata) GetReason() string {
 	return r.Reason
 }
 
+// SetReason 设置状态原因文本，并返回 r 以支持链式调用。
 func (r *ResponseMetadata) SetReason(reason string) *ResponseMetadata {
 	r.Reason = reason
 	return r
@@ -94,6 +99,7 @@ var ResponseMetadataKnownKeys = map[string]bool{
 	"content_type": true, "timestamp": true, "timeout": true, "status": true, "reason": true, "topic": true,
 }
 
+// FromJsonString 从 JSON 字符串解码元数据。
 func (r *ResponseMetadata) FromJsonString(jsonStr string) error {
 	return json.Unmarshal([]byte(jsonStr), r)
 }

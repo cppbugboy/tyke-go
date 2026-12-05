@@ -38,10 +38,12 @@ func DefaultConnectionPoolConfig() ConnectionPoolConfig {
 // ConnectionPool 管理单个服务器 UUID 的可重用 IPC 连接池。
 // 支持延迟创建、空闲超时清理以及可配置的最大/最小连接数。
 type ConnectionPool struct {
-	serverUuid       string
-	config           ConnectionPoolConfig
-	idle             []*IPCConnection
-	active           int32
+	serverUuid string
+	config     ConnectionPoolConfig
+	idle       []*IPCConnection
+	active     int32
+	// total 是 idle + active 的总数，即"已占用或已空闲的连接数"。
+	total            int32
 	mu               sync.Mutex
 	available        chan struct{}
 	stopCh           chan struct{}
@@ -50,8 +52,7 @@ type ConnectionPool struct {
 	stopped          atomic.Bool
 }
 
-// NewConnectionPool 为指定的服务器 UUID 创建一个新的 ConnectionPool 并启动
-// 后台清理循环。
+// NewConnectionPool 为指定的服务器 UUID 创建一个新的 ConnectionPool。
 func NewConnectionPool(serverUuid string, config ConnectionPoolConfig) *ConnectionPool {
 	p := &ConnectionPool{
 		serverUuid: serverUuid,
@@ -61,10 +62,13 @@ func NewConnectionPool(serverUuid string, config ConnectionPoolConfig) *Connecti
 	}
 	p.createConnection = p.defaultCreateConnection
 
-	p.wg.Add(1)
-	go p.cleanupLoop()
+	if config.IdleTimeoutMs > 0 {
+		p.wg.Add(1)
+		go p.cleanupLoop()
+	}
 
-	common.LogInfo("Connection pool created", "server_uuid", serverUuid, "max", config.MaxConnections, "min_idle", config.MinIdleConnections)
+	common.LogInfo("Connection pool created", "server_uuid", serverUuid, "max", config.MaxConnections,
+		"min_idle", config.MinIdleConnections, "idle_timeout_ms", config.IdleTimeoutMs)
 	return p
 }
 
@@ -92,13 +96,20 @@ func (p *ConnectionPool) Acquire() (*IPCConnection, error) {
 		}
 		common.LogWarn("Idle connection invalid, destroying", "server", p.serverUuid)
 		conn.Close()
+		atomic.AddInt32(&p.total, -1)
 	}
 
-	canCreate := int(atomic.LoadInt32(&p.active)) < p.config.MaxConnections
+	// MaxConnections == 0 表示"不限制"，与 C++ 侧
+	// `if (max_connections == 0 || total < max_connections)` 对齐。
+	//
+	// 口径与 C++ 一致：比较的是 total（idle + active），而不是只有 active。
+	canCreate := p.config.MaxConnections == 0 ||
+		int(atomic.LoadInt32(&p.total)) < p.config.MaxConnections
 	if canCreate {
 		atomic.AddInt32(&p.active, 1)
+		atomic.AddInt32(&p.total, 1)
 	}
-	// 锁内取空闲数用于日志,避免解锁后无锁读 len(p.idle) 的数据竞争(G-M12)。
+	// 锁内取空闲数用于日志,避免解锁后无锁读 len(p.idle) 的数据竞争
 	idleSnapshot := len(p.idle)
 	p.mu.Unlock()
 
@@ -110,6 +121,7 @@ func (p *ConnectionPool) Acquire() (*IPCConnection, error) {
 			return conn, nil
 		}
 		atomic.AddInt32(&p.active, -1)
+		atomic.AddInt32(&p.total, -1)
 		// 通知一个等待者重试，避免其只能等到 AcquireTimeout 超时
 		select {
 		case p.available <- struct{}{}:
@@ -152,14 +164,19 @@ func (p *ConnectionPool) Acquire() (*IPCConnection, error) {
 			conn.Close()
 		}
 
-		if int(atomic.LoadInt32(&p.active)) < p.config.MaxConnections {
+		// 这里也必须处理 MaxConnections == 0，且口径与首轮一致（total 而非 active）。
+		canCreateAgain := p.config.MaxConnections == 0 ||
+			int(atomic.LoadInt32(&p.total)) < p.config.MaxConnections
+		if canCreateAgain {
 			atomic.AddInt32(&p.active, 1)
+			atomic.AddInt32(&p.total, 1)
 			p.mu.Unlock()
 			conn := p.createConnection()
 			if conn != nil {
 				return conn, nil
 			}
 			atomic.AddInt32(&p.active, -1)
+			atomic.AddInt32(&p.total, -1)
 			// 创建失败，通知其他等待者重试
 			select {
 			case p.available <- struct{}{}:
@@ -185,15 +202,15 @@ func (p *ConnectionPool) Release(conn *IPCConnection, shouldReconnect bool) {
 	if p.stopped.Load() {
 		conn.Close()
 		atomic.AddInt32(&p.active, -1)
+		atomic.AddInt32(&p.total, -1)
 		return
 	}
 
 	if shouldReconnect || !conn.IsValid() {
 		common.LogWarn("Releasing broken connection", "server", p.serverUuid)
 		conn.Close()
-		// 不在此同步创建补偿连接：原实现锁内 Unlock→createConnection→Lock 会引发
-		// active 计数误判与 defer Unlock 在 panic 时解锁未锁定 mutex 的风险。
-		// MinIdleConnections 仅作为 cleanupLoop 的清理下限，不主动预热连接。
+		// 连接被销毁：total（idle + active）同步递减；归还到 idle 的连接仍计入 total。
+		atomic.AddInt32(&p.total, -1)
 	} else {
 		conn.UpdateLastUsedTime()
 		p.idle = append(p.idle, conn)
@@ -208,16 +225,19 @@ func (p *ConnectionPool) Release(conn *IPCConnection, shouldReconnect bool) {
 	}
 }
 
+// GetIdleCount 返回当前空闲连接数（并发安全）。
 func (p *ConnectionPool) GetIdleCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.idle)
 }
 
+// GetActiveCount 返回当前被借出的连接数（并发安全）。
 func (p *ConnectionPool) GetActiveCount() int {
 	return int(atomic.LoadInt32(&p.active))
 }
 
+// GetServerUuid 返回连接池对应的服务端 UUID。
 func (p *ConnectionPool) GetServerUuid() string {
 	return p.serverUuid
 }
@@ -240,6 +260,7 @@ func (p *ConnectionPool) Stop() {
 	for _, conn := range p.idle {
 		conn.Close()
 	}
+	atomic.AddInt32(&p.total, -int32(len(p.idle)))
 	p.idle = nil
 	// 不重置 active：活跃连接仍可能被调用方持有，由其 Release 时自然递减。
 	// 强置为 0 会导致后续 Release 让 active 变为负数。
@@ -249,6 +270,9 @@ func (p *ConnectionPool) Stop() {
 
 func (p *ConnectionPool) defaultCreateConnection() *IPCConnection {
 	conn := NewIPCConnection()
+	// 与 C++ 侧 ConnectionPool::CreateConnection 一致：用 config.ConnectTimeoutMs
+	// 建连、用 config.RwTimeoutMs 作为后续 I/O 的默认超时。
+	conn.SetRWTimeout(p.config.RwTimeoutMs)
 	result := conn.Connect(p.serverUuid, p.config.ConnectTimeoutMs)
 	if !result.HasValue() {
 		common.LogError("Failed to connect new connection", "server", p.serverUuid, "error", result.Err)
@@ -311,6 +335,7 @@ func (p *ConnectionPool) cleanupIdleConnections() {
 		if shouldRemove {
 			conn.Close()
 			p.idle = append(p.idle[:i], p.idle[i+1:]...)
+			atomic.AddInt32(&p.total, -1)
 		} else {
 			i++
 		}

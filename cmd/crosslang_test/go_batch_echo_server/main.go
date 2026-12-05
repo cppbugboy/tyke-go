@@ -6,9 +6,9 @@
 //
 // 用法：
 //  1. 启动本服务端（默认监听名 "batch_transfer_test"）：
-//     go run ./cmd/crosslang_test/go_batch_echo_server.go [服务名]
+//     go run ./cmd/crosslang_test/go_batch_echo_server [服务名]
 //  2. 运行批量客户端（C++: batch_transfer_test.exe cpp-batch-client [服务名]
-//     或 Go: go run ./cmd/crosslang_test/go_batch_client.go [服务名]）
+//     或 Go: go run ./cmd/crosslang_test/go_batch_client [服务名]）
 package main
 
 import (

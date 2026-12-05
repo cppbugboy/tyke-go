@@ -1,3 +1,8 @@
+// 帧解析与分片重组的单元测试。
+//
+// 覆盖：帧长度/负载上限、坏帧头后能继续解析后续合法帧、
+// 不完整缓冲的等待语义、分片头各字段的边界校验、偏移连续性、
+// 分片重组状态重置与完成判定，以及批量帧的往返/空/超限/截断解析。
 package ipc
 
 import (
@@ -42,7 +47,7 @@ func TestExtractFrame_TotalLenTooSmall(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for totalLen < 1, got nil")
 	}
-	// X2：损坏帧头只丢弃 4 字节（帧头大小），保留后续数据。
+	// 损坏帧头只丢弃 4 字节（帧头大小），保留后续数据。
 	if len(buf) != 3 {
 		t.Fatalf("after corrupt header, buffer len = %d, want 3 (only 4-byte header discarded)", len(buf))
 	}
@@ -57,7 +62,7 @@ func TestExtractFrame_PayloadTooLarge(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for payload > MaxFramePayloadLen, got nil")
 	}
-	// X2：损坏帧头只丢弃 4 字节（帧头大小）。buf 初始 9 字节 → 剩余 5 字节
+	// 损坏帧头只丢弃 4 字节（帧头大小）。buf 初始 9 字节 → 剩余 5 字节
 	//（totalLen 的 4 字节高位 + 帧类型字节，因为 encodeU32 追加到 4 字节初始切片
 	// 后 append(MsgData) 实际得到 8+1=9 字节；丢弃前 4 字节即 totalLen 低 4 字节）。
 	if len(buf) != 5 {
@@ -65,8 +70,6 @@ func TestExtractFrame_PayloadTooLarge(t *testing.T) {
 	}
 }
 
-// TestExtractFrame_CorruptHeaderThenValidFrameRecovers 验证 X2 恢复语义：
-// 坏帧头后的合法帧必须能从剩余缓冲区中继续提取，不能把整个缓冲区丢弃。
 func TestExtractFrame_CorruptHeaderThenValidFrameRecovers(t *testing.T) {
 	// 构造：损坏帧头(totalLen=0) + 一条合法帧（payload = "ok"）。
 	// 注意：损坏帧头本身是 4 字节 totalLen=0，紧跟其后的 1 字节 0x00 属于合法帧的

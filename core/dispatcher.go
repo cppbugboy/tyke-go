@@ -20,6 +20,16 @@ func DispatchRequest(request *Request, response *Response) {
 	start := time.Now()
 	common.LogDebug("Dispatching request", "route", request.GetRoute(), "msg_uuid", request.GetMsgUUID())
 
+	// 用户过滤器/处理器 panic 的收敛点。
+	defer func() {
+		ro := recover()
+		if ro != nil {
+			common.LogError("Request handler panicked", "route", request.GetRoute(),
+				"msg_uuid", request.GetMsgUUID(), "panic", ro)
+			response.SetResult(int(common.StatusInternalError), "handler panicked")
+		}
+	}()
+
 	router := GetRequestRouter()
 	routeEntry := router.GetRouteEntry(request.GetRoute())
 	if routeEntry == nil {
@@ -52,10 +62,18 @@ func DispatchRequest(request *Request, response *Response) {
 // DispatchResponse 在全局 ResponseRouter 中查找响应的路由并执行
 // 处理器链。如果没有匹配的路由，则在丢弃响应之前
 // 回退检查请求存根表（func 回调和 Future）。
-//
-// R2 重构：不再返回所有权语义（对象由 GC 管理）。
 func DispatchResponse(response *Response) {
 	common.LogDebug("Dispatching response", "route", response.GetRoute(), "msg_uuid", response.GetMsgUUID())
+
+	// 响应处理发生在读循环 goroutine 上；用户处理器 panic 不能让整条连接
+	// 因为一帧坏回调而退出（IPC 层会把它当成协议错误）。就地记录并丢弃
+	// 这一条响应。
+	defer func() {
+		if ro := recover(); ro != nil {
+			common.LogError("Response handler panicked", "route", response.GetRoute(),
+				"msg_uuid", response.GetMsgUUID(), "panic", ro)
+		}
+	}()
 
 	router := GetResponseRouter()
 	routeEntry := router.GetRouteEntry(response.GetRoute())

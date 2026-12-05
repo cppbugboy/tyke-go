@@ -20,6 +20,7 @@ func NewRequestMetadata() RequestMetadata {
 	return RequestMetadata{MetadataBase: NewMetadataBase()}
 }
 
+// MarshalJSON 将元数据编码为协议要求的 JSON（含自定义 headers）。
 func (r RequestMetadata) MarshalJSON() ([]byte, error) {
 	raw := map[string]any{
 		"module":       r.Module,
@@ -70,6 +71,7 @@ var RequestMetadataKnownKeys = map[string]bool{
 	"route": true, "content_type": true, "timestamp": true, "timeout": true, "topic": true,
 }
 
+// FromJsonString 从 JSON 字符串解码元数据。
 func (r *RequestMetadata) FromJsonString(jsonStr string) error {
 	return json.Unmarshal([]byte(jsonStr), r)
 }

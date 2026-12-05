@@ -14,27 +14,27 @@ import (
 
 // EncodeRequest serializes a Request into the Tyke wire format.
 func EncodeRequest(request *Request) ([]byte, error) {
-	common.LogInfo("Encoding request", "route", request.GetRoute())
+	common.LogDebug("Encoding request", "route", request.GetRoute())
 	return encodeRequest(request)
 }
 
 // DecodeRequest deserializes a byte slice into a Request. On success, dataSize is set
 // to the number of bytes consumed.
 func DecodeRequest(dataVec []byte, request *Request, dataSize *uint32) bool {
-	common.LogInfo("Decoding request", "size", len(dataVec))
+	common.LogDebug("Decoding request", "size", len(dataVec))
 	return decode(dataVec, request, dataSize)
 }
 
 // EncodeResponse serializes a Response into the Tyke wire format.
 func EncodeResponse(response *Response) ([]byte, error) {
-	common.LogInfo("Encoding response", "route", response.GetRoute())
+	common.LogDebug("Encoding response", "route", response.GetRoute())
 	return encodeResponse(response)
 }
 
 // DecodeResponse deserializes a byte slice into a Response. On success, dataSize is set
 // to the number of bytes consumed.
 func DecodeResponse(dataVec []byte, response *Response, dataSize *uint32) bool {
-	common.LogInfo("Decoding response", "size", len(dataVec))
+	common.LogDebug("Decoding response", "size", len(dataVec))
 	return decode(dataVec, response, dataSize)
 }
 
@@ -62,6 +62,21 @@ func encodeCommon(ph *common.ProtocolHeader, metadataString string, content []by
 	metaBytes := []byte(metadataString)
 	contentBytes := content
 
+	// 编码侧必须与解码侧同口径做容量校验（与 C++ DataProc::Encode 对齐）。
+	const maxMetaLen = 256 * 1024
+	const maxContentLen = 1024 * 1024
+	const maxMessageLen = 1024 * 1024
+	if len(metaBytes) > maxMetaLen {
+		return nil, fmt.Errorf("metadata exceeds protocol limit (256KiB): %d bytes", len(metaBytes))
+	}
+	if len(contentBytes) > maxContentLen {
+		return nil, fmt.Errorf("content exceeds protocol limit (1MiB): %d bytes", len(contentBytes))
+	}
+	if common.ProtocolHeaderSize+len(metaBytes)+len(contentBytes) > maxMessageLen {
+		return nil, fmt.Errorf("message exceeds protocol limit (1MiB including header and metadata): %d bytes",
+			common.ProtocolHeaderSize+len(metaBytes)+len(contentBytes))
+	}
+
 	headerSize := uint32(common.ProtocolHeaderSize)
 	metaSize := uint32(len(metaBytes))
 	contentSize := uint32(len(contentBytes))
@@ -77,6 +92,7 @@ func encodeCommon(ph *common.ProtocolHeader, metadataString string, content []by
 	offset += 4
 	binary.LittleEndian.PutUint32(dataVec[offset:], uint32(ph.MsgType))
 	offset += 4
+	ph.Reserved[0] = common.ProtocolVersion
 	for i := 0; i < 3; i++ {
 		binary.LittleEndian.PutUint32(dataVec[offset:], ph.Reserved[i])
 		offset += 4
@@ -119,7 +135,7 @@ func (r *Response) setContent(c []byte)                        { r.content = c }
 //   - 返回 false : 解码失败。此时 dataSize 表示"数据已确定无效,至少应丢弃这么多字节":
 //   - 若报头长度字段已成功解析(数据长度足够),dataSize = header+meta+content(整帧丢弃);
 //   - 若只是数据不完整(字节数不足),dataSize = 0(应等待更多数据)。
-//     调用方可据此区分"需要更多数据"与"无效数据应丢弃",避免坏数据导致的死等(G-M5)。
+//     调用方可据此区分"需要更多数据"与"无效数据应丢弃",避免坏数据导致的死等
 func decode(dataVec []byte, msg decodable, dataSize *uint32) bool {
 	*dataSize = 0
 	vecSize := uint32(len(dataVec))
@@ -149,6 +165,13 @@ func decode(dataVec []byte, msg decodable, dataSize *uint32) bool {
 		common.LogError("Protocol magic mismatch")
 		// 报头非法:已消耗 headerSize 字节,让调用方丢弃报头而非死等。
 		*dataSize = headerSize
+		return false
+	}
+
+	if peerVersion := ph.Reserved[0]; !common.AcceptableProtocolVersion(peerVersion) {
+		common.LogError("Protocol version mismatch", "peer", peerVersion, "local", common.ProtocolVersion)
+		// 头部已完整且版本明确不兼容：整帧作废。
+		*dataSize = headerSize + ph.MetadataLen + ph.ContentLen
 		return false
 	}
 
@@ -189,7 +212,7 @@ func decode(dataVec []byte, msg decodable, dataSize *uint32) bool {
 		if err := msg.setMetadataFromJson(metaStr); err != nil {
 			common.LogError("Metadata deserialization failed", "error", err)
 			// 元数据已完整但 JSON 解析失败:数据确定无效,丢弃整帧而非死等。
-			// 语义与 C++ 端 DataProc::Decode 一致（X3）:
+			// 语义与 C++ 端 DataProc::Decode 一致:
 			// 长度字段均已校验且帧数据完整,此时 dataSize 必须 >0,
 			// 调用方据此判定"无效数据,丢弃",而非"数据不完整,继续等待"。
 			*dataSize = headerSize + metaLen + contLen
