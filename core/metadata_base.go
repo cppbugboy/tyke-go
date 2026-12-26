@@ -5,7 +5,11 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"unicode/utf8"
 
 	"github.com/cppbugboy/tyke-go/common"
 )
@@ -21,7 +25,6 @@ type MetadataBase struct {
 	ContentType string                            `json:"content_type"`
 	Timestamp   string                            `json:"timestamp"`
 	Timeout     uint64                            `json:"timeout"`
-	Topic       string                            `json:"topic"`
 	HeadersMap  map[string]common.JsonValueHolder `json:"-"`
 }
 
@@ -108,17 +111,6 @@ func (m *MetadataBase) SetTimeout(timeout uint64) *MetadataBase {
 	return m
 }
 
-// GetTopic returns the pub/sub topic name, if any.
-func (m *MetadataBase) GetTopic() string {
-	return m.Topic
-}
-
-// SetTopic sets the pub/sub topic name and returns m for chaining.
-func (m *MetadataBase) SetTopic(topic string) *MetadataBase {
-	m.Topic = topic
-	return m
-}
-
 // AddMetadata stores a custom key/value pair in the header map.
 //
 // An empty key is rejected; a nil map is lazily initialized so a zero-value
@@ -144,35 +136,105 @@ func (m *MetadataBase) GetMetadata(key string) (common.JsonValueHolder, bool) {
 	return v, ok
 }
 
-// jsonStringField extracts a string value from a raw JSON map, or returns "" if not found/unparseable.
-func jsonStringField(raw map[string]json.RawMessage, key string) string {
-	if v, ok := raw[key]; ok {
-		var s string
-		if json.Unmarshal(v, &s) == nil {
-			return s
-		}
+// strictJSONStringField extracts a required string known field from a raw JSON
+// map. A missing key yields "". A present key that is null or not a JSON string
+// is a protocol violation (PROTOCOL.md §6.1).
+func strictJSONStringField(raw map[string]json.RawMessage, key string) (string, error) {
+	v, ok := raw[key]
+	if !ok {
+		return "", nil
 	}
-	return ""
+	tv := bytes.TrimSpace(v)
+	if len(tv) == 0 || tv[0] != '"' {
+		return "", fmt.Errorf("known field %q must be a JSON string", key)
+	}
+	var s string
+	if err := json.Unmarshal(tv, &s); err != nil {
+		return "", fmt.Errorf("known field %q is not a valid JSON string: %v", key, err)
+	}
+	return s, nil
 }
 
-// jsonIntField extracts an int value from a raw JSON map, or returns 0 if not found/unparseable.
-func jsonIntField(raw map[string]json.RawMessage, key string) int {
-	if v, ok := raw[key]; ok {
-		var n int
-		if json.Unmarshal(v, &n) == nil {
-			return n
-		}
+// strictJSONUint64Field extracts a required non-negative integer known field.
+// Missing yields 0; null/non-integer/out-of-range is a protocol violation.
+func strictJSONUint64Field(raw map[string]json.RawMessage, key string) (uint64, error) {
+	tok, present, err := strictJSONIntegerToken(raw, key)
+	if err != nil || !present {
+		return 0, err
 	}
-	return 0
+	if tok[0] == '-' {
+		// JSON 整数字面量 "-0" 的数值为 0，属于非负整数；其余负号 token 拒绝。
+		if tok == "-0" {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("known field %q must be a non-negative integer", key)
+	}
+	n, perr := strconv.ParseUint(tok, 10, 64)
+	if perr != nil {
+		return 0, fmt.Errorf("known field %q out of range for uint64: %s", key, tok)
+	}
+	return n, nil
 }
 
-// jsonUint64Field extracts a uint64 value from a raw JSON map, or returns 0 if not found/unparseable.
-func jsonUint64Field(raw map[string]json.RawMessage, key string) uint64 {
-	if v, ok := raw[key]; ok {
-		var n uint64
-		if json.Unmarshal(v, &n) == nil {
-			return n
+// strictJSONInt64Field extracts a required signed integer known field in
+// [min, max]. Missing yields 0; null/non-integer/out-of-range is a violation.
+func strictJSONInt64Field(raw map[string]json.RawMessage, key string, min, max int64) (int64, error) {
+	tok, present, err := strictJSONIntegerToken(raw, key)
+	if err != nil || !present {
+		return 0, err
+	}
+	n, perr := strconv.ParseInt(tok, 10, 64)
+	if perr != nil {
+		return 0, fmt.Errorf("known field %q out of range for int64: %s", key, tok)
+	}
+	if n < min || n > max {
+		return 0, fmt.Errorf("known field %q out of range [%d, %d]: %d", key, min, max, n)
+	}
+	return n, nil
+}
+
+// strictJSONIntegerToken returns the raw integer token of a known field.
+// JSON floats (including 1.0/1e2) are not integers per §6.1's type rules.
+func strictJSONIntegerToken(raw map[string]json.RawMessage, key string) (string, bool, error) {
+	v, ok := raw[key]
+	if !ok {
+		return "", false, nil
+	}
+	tv := bytes.TrimSpace(v)
+	if len(tv) == 0 || (tv[0] != '-' && (tv[0] < '0' || tv[0] > '9')) {
+		return "", false, fmt.Errorf("known field %q must be a JSON integer, got %s", key, string(tv))
+	}
+	if err := common.ValidateJSONDocument(tv); err != nil {
+		return "", false, fmt.Errorf("known field %q must be a JSON integer: %v", key, err)
+	}
+	for _, c := range tv {
+		if c == '.' || c == 'e' || c == 'E' {
+			return "", false, fmt.Errorf("known field %q must be a JSON integer, got %s", key, string(tv))
 		}
 	}
-	return 0
+	return string(tv), true, nil
+}
+
+// decodeMetadataObject parses a metadata JSON document into a raw key map and
+// validates strict domain rules (UTF-8, no lone surrogates, numbers in range,
+// single JSON object, no trailing data). Returns a fresh map on success.
+func decodeMetadataObject(data []byte) (map[string]json.RawMessage, error) {
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("metadata is not valid UTF-8")
+	}
+	if err := common.ValidateJSONDocument(data); err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("metadata must be a JSON object")
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return nil, fmt.Errorf("metadata is not a JSON object: %v", err)
+	}
+	if raw == nil {
+		return nil, fmt.Errorf("metadata must be a JSON object")
+	}
+	return raw, nil
 }

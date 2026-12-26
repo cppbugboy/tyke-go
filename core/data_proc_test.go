@@ -224,8 +224,8 @@ func TestSetModuleNameIsAppliedToOutgoingRequests(t *testing.T) {
 	}
 }
 
-// TestSendPreservesPresetMsgUUID 验证同步 Send / Subscribe / Unsubscribe
-// 不再无条件覆盖调用方预设的 msg_uuid（与异步路径语义一致）。
+// TestSendPreservesPresetMsgUUID 验证同步 Send 不再无条件覆盖调用方
+// 预设的 msg_uuid（与异步路径语义一致）。
 //
 // 不用真实网络：Send 在编码前就会把元数据写好，这里直接调用
 // EncodeRequest 读回字节里的 msg_uuid 做断言。
@@ -239,12 +239,6 @@ func TestSendPreservesPresetMsgUUID(t *testing.T) {
 		{"Send", func(r *Request) common.BoolResult {
 			return r.Send("no-such-server-for-uuid-preset", &Response{}, 10)
 		}},
-		{"Subscribe", func(r *Request) common.BoolResult {
-			return r.Subscribe("no-such-server-for-uuid-preset", "l", "t", 10)
-		}},
-		{"Unsubscribe", func(r *Request) common.BoolResult {
-			return r.Unsubscribe("no-such-server-for-uuid-preset", "l", "t", 10)
-		}},
 	}
 
 	for _, tc := range cases {
@@ -257,5 +251,61 @@ func TestSendPreservesPresetMsgUUID(t *testing.T) {
 				t.Fatalf("%s overwrote preset msg_uuid: got %q, want %q", tc.name, got, preset)
 			}
 		})
+	}
+}
+
+// buildHeaderOnly 构造只有 28 字节协议头、声明给定 metadata/content 长度的输入。
+func buildHeaderOnly(metaLen, contentLen uint32) []byte {
+	h := make([]byte, common.ProtocolHeaderSize)
+	magic := common.ProtocolMagic()
+	copy(h[0:4], magic[:])
+	binary.LittleEndian.PutUint32(h[4:8], 1)
+	binary.LittleEndian.PutUint32(h[8:12], common.ProtocolVersion)
+	binary.LittleEndian.PutUint32(h[20:24], metaLen)
+	binary.LittleEndian.PutUint32(h[24:28], contentLen)
+	return h
+}
+
+// TestDecode_TotalLengthBoundary 校验逻辑消息总长上限（28B 头 + metadata + content ≤ 1MiB）。
+func TestDecode_TotalLengthBoundary(t *testing.T) {
+	maxTotal := uint32(common.MaxMessageLen - common.ProtocolHeaderSize)
+	// 恰好 1MiB：长度合法，但只有头部 → incomplete，dataSize 必须为 0。
+	exact := buildHeaderOnly(common.MaxMetadataLen, maxTotal-common.MaxMetadataLen)
+	var req Request
+	var used uint32
+	if DecodeRequest(exact, &req, &used) {
+		t.Fatal("header-only max-length input must not decode")
+	}
+	if used != 0 {
+		t.Fatalf("exact boundary header-only: used = %d, want 0 (incomplete)", used)
+	}
+	// 1MiB + 1：总长非法 → invalid，丢弃 28 字节头。
+	over := buildHeaderOnly(common.MaxMetadataLen, maxTotal-common.MaxMetadataLen+1)
+	if DecodeRequest(over, &req, &used) {
+		t.Fatal("max+1 total length must be rejected")
+	}
+	if used != common.ProtocolHeaderSize {
+		t.Fatalf("max+1 total: used = %d, want %d (discard header)", used, common.ProtocolHeaderSize)
+	}
+	// 响应解码走同一检查。
+	var resp Response
+	if DecodeResponse(over, &resp, &used) || used != common.ProtocolHeaderSize {
+		t.Fatalf("DecodeResponse max+1: used=%d, want %d", used, common.ProtocolHeaderSize)
+	}
+}
+
+// TestDecode_TotalLengthWideArithmetic 校验 meta+content 不因 uint32 回绕而漏判。
+func TestDecode_TotalLengthWideArithmetic(t *testing.T) {
+	// metaLen 合法（256KiB）但 contentLen 略超上限：单字段检查先拒绝。
+	h := buildHeaderOnly(common.MaxMetadataLen, common.MaxContentLen+1)
+	var req Request
+	var used uint32
+	if DecodeRequest(h, &req, &used) || used != common.ProtocolHeaderSize {
+		t.Fatalf("content over limit: used=%d", used)
+	}
+	// 两个字段各自不超限但合计超总长：拒绝。
+	h = buildHeaderOnly(common.MaxMetadataLen, common.MaxContentLen-common.MaxMetadataLen+1)
+	if DecodeRequest(h, &req, &used) || used != common.ProtocolHeaderSize {
+		t.Fatalf("sum over total limit: used=%d", used)
 	}
 }

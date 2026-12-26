@@ -25,13 +25,13 @@ func TestDispatcherHonorsByteCap(t *testing.T) {
 	schedule := func(func()) bool { return true }
 	payload := bytes.Repeat([]byte{0x5A}, 400)
 
-	if !d.push(payload, 0, 1000, noop, schedule, false) {
+	if !d.pushBudgeted(payload, 0, 1000, noop, schedule, false, nil, nil, true) {
 		t.Fatalf("第 1 条应入队")
 	}
-	if !d.push(payload, 0, 1000, noop, schedule, false) {
+	if !d.pushBudgeted(payload, 0, 1000, noop, schedule, false, nil, nil, true) {
 		t.Fatalf("第 2 条应入队")
 	}
-	if d.push(payload, 0, 1000, noop, schedule, false) {
+	if d.pushBudgeted(payload, 0, 1000, noop, schedule, false, nil, nil, true) {
 		t.Fatalf("1200 字节超过 1000 上限，第 3 条不应被接受")
 	}
 	if got := d.pendingBytesTotal(); got != 800 {
@@ -40,10 +40,10 @@ func TestDispatcherHonorsByteCap(t *testing.T) {
 
 	// 条数上限独立生效
 	d2 := &perConnDispatcher{}
-	if !d2.push(payload, 1, 0, noop, schedule, false) {
+	if !d2.pushBudgeted(payload, 1, 0, noop, schedule, false, nil, nil, true) {
 		t.Fatalf("第 1 条应入队")
 	}
-	if d2.push(payload, 1, 0, noop, schedule, false) {
+	if d2.pushBudgeted(payload, 1, 0, noop, schedule, false, nil, nil, true) {
 		t.Fatalf("条数上限 1 未生效")
 	}
 }
@@ -57,7 +57,7 @@ func TestDispatcherRollsBackOnScheduleFailure(t *testing.T) {
 	noop := func([]byte) *uint32 { n := uint32(0); return &n }
 
 	failSchedule := func(func()) bool { return false }
-	if d.push([]byte("hello"), 0, 0, noop, failSchedule, false) {
+	if d.pushBudgeted([]byte("hello"), 0, 0, noop, failSchedule, false, nil, nil, true) {
 		t.Fatalf("schedule 返回 false 时 push 必须返回 false")
 	}
 	if got := d.pending(); got != 0 {
@@ -71,7 +71,7 @@ func TestDispatcherRollsBackOnScheduleFailure(t *testing.T) {
 	var ran atomic.Int32
 	okSchedule := func(task func()) bool { go task(); return true }
 	handler := func([]byte) *uint32 { ran.Add(1); n := uint32(5); return &n }
-	if !d.push([]byte("again"), 0, 0, handler, okSchedule, false) {
+	if !d.pushBudgeted([]byte("again"), 0, 0, handler, okSchedule, false, nil, nil, true) {
 		t.Fatalf("回滚后应能重新入队")
 	}
 	if !waitUntil(func() bool { return ran.Load() == 1 }, 2*time.Second) {
@@ -344,14 +344,14 @@ func TestDispatcherBatchFrameIsAtomic(t *testing.T) {
 	deferForever := func(func()) bool { return true } // 不排空，保持队列非空
 
 	// 990 字节整帧通过。
-	if !d.push(make([]byte, 990), 0, 1000, noop, deferForever, true) {
+	if !d.pushBudgeted(make([]byte, 990), 0, 1000, noop, deferForever, true, nil, nil, true) {
 		t.Fatal("990-byte batch frame should be accepted")
 	}
 	if got := d.pendingBytesTotal(); got != 990 {
 		t.Fatalf("pendingBytes = %d, want 990", got)
 	}
 	// 991 字节：整帧超限，必须整体拒绝。
-	if d.push(make([]byte, 991), 0, 1000, noop, deferForever, true) {
+	if d.pushBudgeted(make([]byte, 991), 0, 1000, noop, deferForever, true, nil, nil, true) {
 		t.Fatal("991-byte batch frame must be rejected as a whole")
 	}
 	// 拒绝后账本不变（没有半帧残留）。
@@ -392,7 +392,7 @@ func TestDispatcherBatchFrameSplitsOnDrain(t *testing.T) {
 	}
 	scheduleInline := func(task func()) bool { go task(); return true }
 
-	if !d.push(batch, 0, 0, handler, scheduleInline, true) {
+	if !d.pushBudgeted(batch, 0, 0, handler, scheduleInline, true, nil, nil, true) {
 		t.Fatal("batch frame should be accepted")
 	}
 

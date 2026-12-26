@@ -1,4 +1,4 @@
-// Command server 是完整功能服务端示例：Framework + 路由 + 过滤器 + 发布/订阅。
+// Command server 是完整功能服务端示例：Framework + 路由 + 过滤器。
 //
 // # 这个示例想说明什么
 //
@@ -169,15 +169,6 @@ func handleBeta(_ *core.Request, response *core.Response) {
 	response.SetResult(common.StatusNotSupported, "beta feature is not enabled in this build")
 }
 
-// handleSubscribe 演示订阅确认。
-//
-// 订阅表由框架维护（kSubscribe 由 core 直接处理）；这里的路由处理器演示
-// "业务想在订阅时做额外记录"时该怎么做。
-func handleSubscribe(request *core.Request, response *core.Response) {
-	fmt.Printf("[pubsub] subscriber=%s topic=%s\n", request.GetAsyncUUID(), request.GetTopic())
-	response.SetResult(common.StatusSuccess, "ok")
-}
-
 // ============================================================================
 // 3. 路由注册
 // ============================================================================
@@ -201,11 +192,6 @@ func registerRoutes() {
 	demo.AddRouteHandler("/validate", handleValidate)
 	demo.AddRouteHandler("/secure", handleSecure)
 	demo.AddRouteHandler("/beta", handleBeta)
-
-	// 发布/订阅的业务路由（框架也会直接处理 kSubscribe/kPublish）。
-	topic := root.AddSubGroup("/topic")
-	topic.AddRouteHandler("/subscribe", handleSubscribe)
-	topic.AddRouteHandler("/publish", handleEcho)
 
 	// 响应路由器：异步响应（ResponseAsync）按路由分发到业务处理器。
 	core.GetResponseRouter().GetRoot().
@@ -355,16 +341,6 @@ func main() {
 	}
 
 	registerRoutes()
-
-	// ========================================================================
-	// 事件处理器（发布/订阅）
-	// ========================================================================
-	//
-	// 按 topic 注册的处理器优先，全局处理器兜底。未注册任何处理器时事件会被
-	// 丢弃并记一条 WARN 日志。
-	core.SetGlobalEventHandler(func(topic string, content []byte) {
-		fmt.Printf("[event:global] topic=%s size=%d\n", topic, len(content))
-	})
 
 	// ========================================================================
 	// 连接回调与主动推送

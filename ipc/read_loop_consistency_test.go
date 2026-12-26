@@ -1,4 +1,4 @@
-// 前两组用例直接驱动 clientConnState（读循环的唯一实现，两平台共用），
+// 前两组用例直接驱动 clientGeneration（读循环的唯一实现，两平台共用），
 // 用 net.Pipe 精确控制字节边界；因此不受平台传输差异干扰。
 package ipc
 
@@ -17,9 +17,9 @@ func rawFrame(frameType byte, payload []byte) []byte {
 }
 
 // newPipeConnState 返回一个接好 net.Pipe 的读循环状态与对端。
-func newPipeConnState() (*clientConnState, net.Conn, net.Conn) {
+func newPipeConnState() (*clientGeneration, net.Conn, net.Conn) {
 	server, client := net.Pipe()
-	return &clientConnState{}, client, server
+	return &clientGeneration{conn: client}, client, server
 }
 
 // TestReadLoopKeepsPartialFrameAcrossTimeout 验证"一次读超时不得丢半帧"。
@@ -48,13 +48,13 @@ func TestReadLoopKeepsPartialFrameAcrossTimeout(t *testing.T) {
 	}()
 
 	// 第一次：只收到半帧，必须超时，且不得消费掉半帧。
-	first := state.readLoop(client, func([]byte) bool { return true }, 60)
+	first := state.readLoop(func([]byte) bool { return true }, 60)
 	if first.Status() != ReadLoopTimeout {
 		t.Fatalf("first readLoop status = %v, want timeout (err=%s)", first.Status(), first.Err)
 	}
 
 	var got []byte
-	second := state.readLoop(client, func(data []byte) bool {
+	second := state.readLoop(func(data []byte) bool {
 		got = append([]byte(nil), data...)
 		return true
 	}, 3000)
@@ -152,7 +152,7 @@ func TestClientFragmentContinuity(t *testing.T) {
 		_, _ = server.Write(hole)
 	}()
 
-	r := state.readLoop(client, func([]byte) bool { return true }, 2000)
+	r := state.readLoop(func([]byte) bool { return true }, 2000)
 	if r.Status() != ReadLoopError {
 		t.Fatalf("status = %v, want error (hole fragment must be rejected)", r.Status())
 	}
@@ -254,7 +254,7 @@ func TestReadLoopStatusValues(t *testing.T) {
 		defer client.Close()
 		defer server.Close()
 
-		r := state.readLoop(client, func([]byte) bool { return true }, 60)
+		r := state.readLoop(func([]byte) bool { return true }, 60)
 		if r.Status() != ReadLoopTimeout {
 			t.Fatalf("status = %v, want timeout", r.Status())
 		}
@@ -271,7 +271,7 @@ func TestReadLoopStatusValues(t *testing.T) {
 			time.Sleep(30 * time.Millisecond)
 			server.Close()
 		}()
-		r := state.readLoop(client, func([]byte) bool { return true }, 3000)
+		r := state.readLoop(func([]byte) bool { return true }, 3000)
 		if r.Status() != ReadLoopPeerClosed {
 			t.Fatalf("status = %v, want peer_closed (err=%s)", r.Status(), r.Err)
 		}
@@ -283,10 +283,10 @@ func TestReadLoopStatusValues(t *testing.T) {
 
 		done := make(chan ReadLoopResult, 1)
 		go func() {
-			done <- state.readLoop(client, func([]byte) bool { return true }, 5000)
+			done <- state.readLoop(func([]byte) bool { return true }, 5000)
 		}()
 		time.Sleep(50 * time.Millisecond)
-		state.markClosed()
+		state.closed.Store(true)
 		client.Close()
 		select {
 		case r := <-done:
@@ -306,7 +306,7 @@ func TestReadLoopStatusValues(t *testing.T) {
 		go func() {
 			_, _ = server.Write(rawFrame(protocol.MsgData, []byte("x")))
 		}()
-		r := state.readLoop(client, func(data []byte) bool { return string(data) == "x" }, 3000)
+		r := state.readLoop(func(data []byte) bool { return string(data) == "x" }, 3000)
 		if r.Status() != ReadLoopStoppedByCallback {
 			t.Fatalf("status = %v, want stopped_by_callback", r.Status())
 		}
@@ -326,7 +326,7 @@ func TestEmptyLogicalMessageDelivered(t *testing.T) {
 
 	var msgs []string
 	var mu sync.Mutex
-	r := state.readLoop(client, func(data []byte) bool {
+	r := state.readLoop(func(data []byte) bool {
 		mu.Lock()
 		msgs = append(msgs, string(data))
 		n := len(msgs)
@@ -363,7 +363,7 @@ func TestCorruptHeaderThenValidFrameSameRead(t *testing.T) {
 	}()
 
 	var got string
-	r := state.readLoop(client, func(data []byte) bool {
+	r := state.readLoop(func(data []byte) bool {
 		got = string(data)
 		return true
 	}, 3000)

@@ -3,7 +3,7 @@
 Tyke 是一个 **Go 1.24** 的本地 IPC 框架：Linux 走 **Unix 域抽象套接字**；
 Windows 优先走 **AF_UNIX**（Windows 10 1803+），不支持时自动回退到**命名管道**
 （go-winio + 自写的多实例监听器）。提供同步请求-响应、即发即弃、回调、Future 四种发送模式，
-以及发布/订阅、请求存根、泛型路由 + 过滤器链、连接池。
+以及请求存根、泛型路由 + 过滤器链、连接池。
 
 本仓库是 **Go 实现**；同一套二进制协议另有一份独立的 **C++ 实现**
 （单独仓库，仓库名 `tyke-cpp`），两端可跨语言互通。
@@ -28,7 +28,7 @@ Windows 优先走 **AF_UNIX**（Windows 10 1803+），不支持时自动回退�
 - **并发模型**：单队列协程池（FIFO + 自动扩缩容 + panic 恢复）、分层时间轮（高层刻度由 `Init()` 按
   `tick[i] = tick[i-1] × slot[i-1]` 逐层推导，匹配级联语义）、`sync`/`atomic`。
 - **架构特性**：泛型路由器 + 过滤器链（洋葱模型）、请求存根（回调 / Future 超时清理）、
-  发布/订阅表、请求级 `context.WithTimeout`、**读循环结束原因显式化**（`ReadLoopResult`）。
+  请求级 `context.WithTimeout`、**读循环结束原因显式化**（`ReadLoopResult`）。
 - **与 C++ 的刻意差异**：请求/响应对象**不走对象池**（直接构造，GC 管理）；超时用标准库
   `context` 而不是自造 Context 体系；读循环与连接管理在两平台之间共用同一份实现。
 
@@ -112,11 +112,11 @@ func main() {
 ├── go.mod / go.sum            # 单一 module：github.com/cppbugboy/tyke-go（go 1.24）
 ├── common/                    # 协议常量、StatusCode/MessageType、Result[T]、UUID/时间戳、slog 日志
 ├── component/                 # 协程池（单队列 FIFO + 扩缩容）、分层时间轮
-├── core/                      # Framework、路由/分发、Request/Response、stub、pubsub、编解码
+├── core/                      # Framework、路由/分发、Request/Response、stub、编解码
 ├── protocol/                  # 协议层：帧/分片/批量编解码 + FrameConsumer（字节 ↔ 逻辑消息）
 ├── ipc/                       # 传输层+门面：客户端/服务端、连接池、派发策略，_win/_linux 平台实现
 ├── examples/                  # 9 个示例（参数与 tyke-cpp/examples 一致）
-│   ├── server/  client/       # 完整功能：路由/过滤器/四种发送模式/pubsub
+│   ├── server/  client/       # 完整功能：路由/过滤器/四种发送模式
 │   ├── echo_server/ echo_client/   # ipc 层回显（长连接 / 短连接 / 大消息）
 │   ├── batch_server/ batch_client/ # 批量帧
 │   ├── pingpong_client/       # 同连接保序校验
@@ -159,9 +159,9 @@ common ──▶ protocol ──▶ ipc(传输+门面) ──▶ core(业务)
 
 | 包 | 目录 | 主要内容 |
 |---|---|---|
-| **common** | `common/` | 协议常量（`ProtocolHeaderSize=28`、魔数、消息类型 0–12）、`StatusCode`（0–17）+ `IsRetryableStatus`、`ContentType` 双向映射、`Result[T]`/`BoolResult`、UUID / 时间戳 / 服务名校验、`slog` 便捷日志 |
+| **common** | `common/` | 协议常量（`ProtocolHeaderSize=28`、魔数、消息类型 0–8）、`StatusCode`（0–12）+ `IsRetryableStatus`、`ContentType` 双向映射、`Result[T]`/`BoolResult`、UUID / 时间戳 / 服务名校验、`slog` 便捷日志 |
 | **component** | `component/` | `CoroutinePool`（单队列 FIFO + 自动扩缩容 + panic 恢复）、`TimingWheel`（分层时间轮） |
-| **core** | `core/` | `Framework`（生命周期单例）、泛型 `RouterBase[T]` + `RouterGroup` + 过滤器接口、`Dispatcher`、`RequestStub*`（回调 / Future 与超时清理）、`PubSub`、`DataProc`（编解码）、`Request`/`Response`/`ResponseFuture` |
+| **core** | `core/` | `Framework`（生命周期单例）、泛型 `RouterBase[T]` + `RouterGroup` + 过滤器接口、`Dispatcher`、`RequestStub*`（回调 / Future 与超时清理）、`DataProc`（编解码）、`Request`/`Response`/`ResponseFuture` |
 | **protocol** | `protocol/` | `BuildFrame` / `ExtractFrame`、分片重组 `FragmentReassembly`、批量帧 `Build/ParseBatchPayload`、`FrameConsumer`（字节→逻辑消息） |
 | **ipc** | `ipc/` | `IPCConnection` / `IPCClientSend*`、`IPCServer`、`ConnectionPool`、派发策略、`ReadLoopResult`（只搬字节） |
 
@@ -171,8 +171,7 @@ common ──▶ protocol ──▶ ipc(传输+门面) ──▶ core(业务)
   关闭顺序与 C++ 一致：**定时器 → 时间轮 → 协程池 → IPC 服务端 → 连接池工厂 → 日志**（顺序不可调，见本 README §10 注意事项）。
 - `core.NewRequest()` / `core.NewResponse()`：直接构造，用完即弃，没有 `Acquire/Release`。
 - `(*Request).Send`（同步）、`SendAsync`（即发即弃）、`SendAsyncWithFunc`（回调）、
-  `SendAsyncWithFuture` → `ResponseFuture`（`GetResponse` / `GetResponseWithTimeout`）；
-  发布/订阅用 `Subscribe` / `Unsubscribe` / `PublishContent`。
+  `SendAsyncWithFuture` → `ResponseFuture`（`GetResponse` / `GetResponseWithTimeout`）。
 - `core.GetRequestRouter()` / `core.GetResponseRouter()`：泛型路由，`GetRouteEntry` 返回表内真指针；
   `AddSubGroup` 同名复用同一个分组（与 C++ 行为一致）。
 - `ipc.ReadLoopResult`：`ReadLoop` 的返回值，用 `Status()` / `IsPeerClosed()` / `IsClosedByLocal()`
@@ -243,8 +242,8 @@ python build.py --lint         # golangci-lint（需自行安装）
 
 | 程序 | 参数 | 说明 |
 |---|---|---|
-| `examples/server` | `-addr <服务名>` | 完整功能服务端：路由分组 + 过滤器链、同步/异步/超时、响应路由器、发布订阅、连接回调与主动推送 |
-| `examples/client` | `-addr <服务名> -listener <本端监听名>` | 客户端：同步 / JSON / 路由不存在 / 超时 / 即发即弃 / 回调 / Future / 发布订阅 |
+| `examples/server` | `-addr <服务名>` | 完整功能服务端：路由分组 + 过滤器链、同步/异步/超时、响应路由器、连接回调与主动推送 |
+| `examples/client` | `-addr <服务名> -listener <本端监听名>` | 客户端：同步 / JSON / 路由不存在 / 超时 / 即发即弃 / 回调 / Future |
 | `examples/echo_server` | `-addr <服务名> -max-conn <N>` | ipc 层回显服务端（连接、断开、身份回调） |
 | `examples/echo_client` | `-addr <服务名> -mode long\|short\|large -count <N>` | 长连接 / 短连接 / 大消息（64 KiB 分片） |
 | `examples/batch_server` | `-addr <服务名>` | 批量帧服务端（逐条回调子消息） |
@@ -275,7 +274,7 @@ go run ./examples/batch_client -addr tyke_demo_batch -count 8
 |---|---|
 | `common` | UUID 形状与唯一性、时间戳格式、临时目录、服务名校验 |
 | `component` | 协程池扩缩容/停机排空、时间轮、对象池 |
-| `core` | 编解码三态、协议版本协商、协议头偏移契约、路由并发注册、stub 超时与 panic 收敛、pubsub、日志隔离 |
+| `core` | 编解码三态、协议版本协商、协议头偏移契约、路由并发注册、stub 超时与 panic 收敛、未知消息拒绝、日志隔离 |
 | `ipc` | 端到端回显、分片与批量、服务端选项/回调/背压、连接池、**读循环一致性**（`read_loop_consistency_test.go`） |
 
 `ipc/read_loop_consistency_test.go` 覆盖：半帧跨读超时保留、连接级关闭不丢已收消息、
@@ -296,13 +295,24 @@ python build.py --test             # 构建 + 单测的包装脚本
 与 `workspace/tyke-go`），然后运行 C++ 仓库里的总驱动：
 
 ```bash
-python ../tyke-cpp/tests/run_all.py               # 全部套件
+python ../tyke-cpp/tests/run_all.py               # 全部套件（本地分组模式）
 python ../tyke-cpp/tests/run_all.py --only go     # 只跑 Go 单测 + -race
 python ../tyke-cpp/tests/run_all.py --only cross  # 只跑跨语言
+# 内网联合验收（三侧源码目录或产物路径，严格口径 + 报告）
+python ../tyke-cpp/tests/run_all.py --joint --strict \
+    --cpp-dir ../tyke-cpp --go-dir . --rust-dir ../tyke-rust --report-dir /tmp/tyke-accept
 ```
 
-> 驱动脚本按相对路径定位两个目录，所以并排放置是前提；本仓库单独使用时
-> 不需要 C++ 仓库，`go test ./...` 即可完整验证 Go 侧。
+> 驱动脚本按相对路径定位两个目录，所以并排放置是前提；布局不同时可用
+> `--go-dir` / `--rust-dir` / `--cpp-dir` 或环境变量 `TYKE_GO_DIR` / `TYKE_RUST_DIR`。
+> 本仓库单独使用时不需要 C++ 仓库，`go test ./...` 即可完整验证 Go 侧。
+
+**Windows 传输强制**：`ipc.SetAFUnixEnabled(false)` 可强制命名管道（必须在创建服务端/
+客户端之前调用）；Go 示例提供 `-transport auto|afunix|pipe` 并在启动时打印实际传输
+（`AF_UNIX (IOCP)` / `named pipe (IOCP)`；Linux 为 `unix domain socket (epoll)`）。
+`run_all.py` 的 `win-afunix` / `win-pipe` 套件对 Go 侧做同样的后端实例证明。
+`go test ./core ./ipc -run '^Fuzz'` 运行定长 fuzz 种子（`perf-baseline` 套件同时采集
+`./ipc` 的 4 个 Benchmark）。
 
 ### 6.4 跨语言对拍（手工）
 
@@ -362,7 +372,7 @@ srv.SetOptions(opts)
 >
 > **服务端没有空闲超时，也不暴露写超时**：服务端阻塞等对端数据（与 C++
 > 的 epoll/重叠 I/O 一致）；写超时固定 10 秒内部生效，对端只发不收时由
-> `MaxPendingWriteBytesPerClient` 把它踢掉——两个实现行为一致，不做成可配项。
+> `MaxPendingWriteBytesPerClient` 把它踢掉——三侧实现行为一致，不做成可配项。
 >
 > **`ListenBacklog` 为什么存在**：命名管道没有内核 backlog，go-winio 的 listener 任一时刻
 > 只维护 1 个可连接实例。tyke 维持 `ListenBacklog` 个并发 Accept 槽位，达到与 C++
@@ -383,7 +393,7 @@ srv.SetOptions(opts)
 
 - **运行期依赖**：Windows 上 `go-winio`（命名管道的薄封装），Linux 上只用标准库 `net`。
 - **协议版本**：`ProtocolHeader.Reserved[0]` 承载版本号（`common.ProtocolVersion = 1`），必须
-  **严格等于**当前版本；其它值（包括未版本化的 `0`）由服务端主动回 `StatusVersionMismatch(14)`，
+  **严格等于**当前版本；其它值（包括未版本化的 `0`）由服务端主动回 `StatusVersionMismatch(10)`（版本不兼容；详见根目录 `PROTOCOL.md` §3），
   而不是静默丢帧让对端超时。这条策略与 C++ 侧逐字节一致。
 - **跨语言**：协议层与 C++ 实现逐字节兼容（28B 头、魔数、消息类型、分片/批量帧、严格的分片连续性
   校验全部同步）。但元数据 JSON 的**键序**两端不同（C++ 按字母序、Go 按声明序），语义等价——
@@ -393,7 +403,7 @@ srv.SetOptions(opts)
 
 ---
 
-## 9. 四种发送模式
+## 9. 四种发送模式与运行指标
 
 ```go
 // 1. 同步：阻塞到收到响应或超时
@@ -416,45 +426,7 @@ if err == nil {
 }
 ```
 
-发布/订阅：
-
-```go
-// 订阅：服务端会往下述 listener UUID 推送事件（同步等待 ACK）
-if r := req.Subscribe(serverUUID, myListenerUUID, "topic/orders", 5000); !r.HasValue() {
-    log.Printf("subscribe failed: %s", r.Err)
-}
-
-// 发布：即发即弃，服务端广播给该 topic 的所有订阅者
-req.PublishContent(serverUUID, "topic/orders", common.ContentTypeJson, payload, 5000)
-
-// 取消订阅
-req.Unsubscribe(serverUUID, myListenerUUID, "topic/orders", 5000)
-```
-
-事件的投递地址是订阅时声明的 `listenerUUID`，不是订阅用的那条连接——所以订阅方需要在
-`listenerUUID` 上起一个服务端并注册响应路由。
-
-### 9.1 事件处理器：按 topic 注册
-
-```go
-// 全局处理器：所有"没有专属处理器"的 topic 走这里（兜底）。
-core.SetGlobalEventHandler(func(topic string, content []byte) {
-    fmt.Printf("[global] %s: %s\n", topic, content)
-})
-
-// 按 topic 注册：精确匹配，重复注册覆盖旧处理器。
-core.SubscribeEventHandler("topic/orders", func(topic string, content []byte) {
-    fmt.Printf("[orders] %s\n", content)
-})
-
-// 注销后该 topic 重新回落到全局处理器。
-core.UnsubscribeEventHandler("topic/orders")
-```
-
-规则：**topic 专属处理器优先，全局处理器只兜底**。处理器在每连接串行派发的协程里
-同步调用（与业务请求处理器同一约束），不要在里面做长阻塞操作。
-
-### 9.2 运行指标导出
+### 9.1 运行指标导出
 
 ```go
 // 注册后框架每 5 秒推送一次快照；传 nil 取消注册。

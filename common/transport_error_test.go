@@ -81,7 +81,7 @@ func TestResultCarriesCode(t *testing.T) {
 func TestEveryStatusCodeHasProducer(t *testing.T) {
 	required := map[StatusCode]string{
 		StatusSuccess:          "data_handler / response",
-		StatusFailure:          "pubsub 参数错误兜底",
+		StatusFailure:          "通用失败（业务/协议兜底）",
 		StatusTimeout:          "请求超时",
 		StatusContentError:     "内容类型非法",
 		StatusRouteError:       "路由未找到",

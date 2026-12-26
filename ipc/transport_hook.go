@@ -24,4 +24,7 @@ func init() {
 	common.TransportConnectedClients = func() int64 {
 		return int64(GetGlobalIPCServer().ConnectedClientCount())
 	}
+	common.TransportWakeDeferredDispatch = func() {
+		wakeDeferredDispatch()
+	}
 }

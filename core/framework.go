@@ -237,10 +237,9 @@ func (f *Framework) Start(listenUuid string) (result common.BoolResult) {
 	// request_stub 属于 core 层，反过来 import ipc 会形成循环依赖。
 	f.ipcServer.SetDisconnectedCallback(func(clientId ipc.ClientId) {
 		deleted := RequestStubDeleteByOwner(StubOwner(clientId))
-		unsubscribed := GetGlobalPubSub().UnsubscribeAll(SubscriberOwner(clientId))
-		if deleted > 0 || unsubscribed > 0 {
+		if deleted > 0 {
 			common.LogInfo("Client disconnected, cleaned up",
-				"client_id", clientId, "stub_entries", deleted, "subscriptions", unsubscribed)
+				"client_id", clientId, "stub_entries", deleted)
 		}
 	})
 

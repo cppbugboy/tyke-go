@@ -2,9 +2,8 @@
 //
 // This file implements the IPC data callback entry and request/response handlers:
 // DataCallback parses the protocol header and dispatches to sync/async request
-// handlers, response handlers, and pub/sub handlers by message type. Timeout
-// callbacks are driven by stdlib context.WithTimeout; responses are managed
-// by the GC.
+// handlers and response handlers by message type. Timeout callbacks are driven
+// by stdlib context.WithTimeout; responses are managed by the GC.
 
 package core
 
@@ -13,86 +12,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/cppbugboy/tyke-go/common"
 )
 
-// EventHandler 处理收到的 kEvent 消息（发布/订阅事件推送）。
-// topic 为事件主题，content 为事件内容。
-type EventHandler func(topic string, content []byte)
-
-var (
-	// eventHandlerMu 同时保护全局处理器与按 topic 的处理器表。
-	// 两者在 kEvent 派发时一起读取（"topic 优先、全局兜底"），用同一把锁
-	// 可以保证这次判定看到的一致快照，也避免两把锁之间的顺序约定。
-	eventHandlerMu     sync.RWMutex
-	eventHandler       EventHandler
-	topicEventHandlers map[string]EventHandler
-)
-
-// SetGlobalEventHandler 注册全局事件处理器。服务端/客户端收到 kEvent 消息时调用。
-// 传入 nil 可取消注册。同一进程只有一个处理器。
-//
-// 若某个 topic 通过 SubscribeEventHandler 注册了专属处理器，则该 topic 的
-// 事件**只**投递给专属处理器，全局处理器不再被调用（见 EventHandlerFor）。
-func SetGlobalEventHandler(handler EventHandler) {
-	eventHandlerMu.Lock()
-	defer eventHandlerMu.Unlock()
-	eventHandler = handler
-}
-
-// SubscribeEventHandler 为指定 topic 注册事件处理器。
-//
-// 语义：
-//   - 精确匹配 topic（本框架的 pubsub 不支持通配符，此处也不做前缀/正则匹配）；
-//   - 同一 topic 重复注册会覆盖旧处理器；
-//   - handler 为 nil 等价于 UnsubscribeEventHandler；
-//   - 已注册专属处理器的 topic 不再回落到全局处理器（全局处理器只兜底
-//     "没有任何专属处理器"的 topic）。
-//
-// 处理器在**每连接串行派发**的协程里同步调用（与业务请求处理器同一约束）：
-// 不要在里面做长阻塞操作，否则会堵住该连接后续所有消息。
-func SubscribeEventHandler(topic string, handler EventHandler) {
-	if topic == "" {
-		common.LogWarn("SubscribeEventHandler ignored: empty topic")
-		return
-	}
-	eventHandlerMu.Lock()
-	defer eventHandlerMu.Unlock()
-	if handler == nil {
-		delete(topicEventHandlers, topic)
-		return
-	}
-	if topicEventHandlers == nil {
-		topicEventHandlers = make(map[string]EventHandler)
-	}
-	topicEventHandlers[topic] = handler
-}
-
-// UnsubscribeEventHandler 注销指定 topic 的专属处理器。
-// 注销后该 topic 的事件重新回落到全局处理器；topic 未注册时是空操作。
-func UnsubscribeEventHandler(topic string) {
-	eventHandlerMu.Lock()
-	defer eventHandlerMu.Unlock()
-	delete(topicEventHandlers, topic)
-}
-
-// EventHandlerFor 返回处理某 topic 事件时应调用的处理器：
-// 有专属处理器则用它，否则回落到全局处理器（两者都可能为 nil）。
-func EventHandlerFor(topic string) EventHandler {
-	eventHandlerMu.RLock()
-	defer eventHandlerMu.RUnlock()
-	if handler := topicEventHandlers[topic]; handler != nil {
-		return handler
-	}
-	return eventHandler
-}
-
 // replyTypeFor 把请求类型映射为对应的响应类型。
 //
-// 只有"请求方向"才有可配对的响应类型；响应 / 订阅 / 事件返回 MessageTypeNone，
+// 只有"请求方向"才有可配对的响应类型；响应 / 未知消息返回 MessageTypeNone，
 // 调用方据此放弃回包（避免回声风暴）。
 func replyTypeFor(requestType common.MessageType) common.MessageType {
 	switch requestType {
@@ -171,14 +98,14 @@ func rawMetadata(rawMsg []byte, header common.ProtocolHeader) []byte {
 	return rawMsg[common.ProtocolHeaderSize : common.ProtocolHeaderSize+header.MetadataLen]
 }
 
-// replyVersionMismatch 在版本不兼容时回发一条 kVersionMismatch(14) 响应
+// replyVersionMismatch 在版本不兼容时回发一条 kVersionMismatch(10) 响应
 //
 // 元数据段始终是 JSON（版本号只约束语义，不改变 JSON 编码方式），因此仍能
 // 尽力解出 msg_uuid / async_uuid，把错误精确匹配到触发它的那次调用：
 //   - 同步请求   → 沿原连接回 kResponse
 //   - 异步请求   → 按 async_uuid 回对应的 kResponseAsync*
 //
-// 只对"请求方向"回包；响应 / 订阅 / 事件一律不回，避免回声风暴。
+// 只对"请求方向"回包；响应 / 未知消息一律不回，避免回声风暴。
 // 解不出 msg_uuid 时降级为只记日志（回一条对不上号的响应没有价值）。
 func replyVersionMismatch(header common.ProtocolHeader, metadata string,
 	clientId common.ClientId, sendDataHandler SendDataHandler) {
@@ -192,7 +119,7 @@ func replyVersionMismatch(header common.ProtocolHeader, metadata string,
 // 回一条 StatusOverloaded 响应，让对端知道"过载可重试"而不是"服务端故障"。
 //
 // 注册给 ipc.IPCServer.SetOverloadCallback 使用。只对请求方向回包；
-// 响应/订阅/事件不回复，避免回声风暴。
+// 响应/未知消息不回复，避免回声风暴。
 func ReplyOverloaded(clientId common.ClientId, rawMsg []byte, send SendDataHandler) {
 	if len(rawMsg) < common.ProtocolHeaderSize {
 		common.LogWarn("ReplyOverloaded: message too short", "size", len(rawMsg))
@@ -348,59 +275,9 @@ func DataCallback(clientId common.ClientId, dataVec []byte, sendDataHandler Send
 			return &zero
 		}
 
-	case common.MessageTypeSubscribe, common.MessageTypeUnsubscribe:
-		request := NewRequest()
-		if DecodeRequest(dataVec, request, &used) {
-			PubSubHandler(clientId, request, sendDataHandler)
-		} else {
-			if used == 0 {
-				common.LogWarn("Decode pubsub request failed, data incomplete, waiting for more data")
-				return nil
-			}
-			common.LogWarn("Decode pubsub request failed, invalid data, discarding")
-			zero := uint32(0)
-			return &zero
-		}
-
-	case common.MessageTypePublish:
-		request := NewRequest()
-		if DecodeRequest(dataVec, request, &used) {
-			PublishHandler(request, sendDataHandler)
-		} else {
-			if used == 0 {
-				common.LogWarn("Decode publish request failed, data incomplete, waiting for more data")
-				return nil
-			}
-			common.LogWarn("Decode publish request failed, invalid data, discarding")
-			zero := uint32(0)
-			return &zero
-		}
-
-	case common.MessageTypeEvent:
-		response := NewResponse()
-		if DecodeResponse(dataVec, response, &used) {
-			topic := response.GetTopic()
-			common.LogDebug("Processing event", "topic", topic, "msg_uuid", response.GetMsgUUID())
-			// topic 专属处理器优先，全局处理器兜底（见 EventHandlerFor）。
-			handler := EventHandlerFor(topic)
-			if handler != nil {
-				_, content := response.GetContent()
-				handler(topic, content)
-			} else {
-				common.LogWarn("No event handler registered, dropping event", "topic", topic)
-			}
-		} else {
-			if used == 0 {
-				common.LogWarn("Decode event failed, data incomplete, waiting for more data")
-				return nil
-			}
-			common.LogWarn("Decode event failed, invalid data, discarding")
-			zero := uint32(0)
-			return &zero
-		}
-
 	default:
-		common.LogWarn("Unknown message type", "type", int(header.MsgType))
+		common.LogWarn("Unknown message type rejected and discarded (no reply)",
+			"type", int(header.MsgType))
 		// 未知消息类型：消息头已消费，丢弃整帧并返回 len(dataVec)，
 		// 避免 used==0 让调用方误以为"需要更多数据"而等待下一帧。
 		discard := uint32(len(dataVec))
@@ -542,107 +419,5 @@ func ResponseHandler(response *Response) {
 		setFutureEntry(response)
 	default:
 		common.LogWarn("Unknown response type", "type", int(response.GetMessageType()))
-	}
-}
-
-// PubSubHandler 处理订阅/取消订阅请求：更新全局 PubSub 订阅表，
-// 并向请求方回发一条确认响应（kResponse，含结果状态码）。
-// 订阅键为订阅方的监听器 async_uuid，服务端通过 SendAsync 向其推送事件。
-func PubSubHandler(clientId common.ClientId, request *Request, sendDataHandler SendDataHandler) {
-	common.LogDebug("PubSubHandler", "client_id", clientId, "msg_type", int(request.GetMessageType()), "topic", request.GetTopic())
-
-	response := NewResponse()
-	response.SetClientId(clientId).
-		SetMessageType(common.MessageTypeResponse).
-		SetRoute(request.GetRoute()).
-		SetMsgUUID(request.GetMsgUUID()).
-		SetModule(request.GetModule()).
-		SetAsyncUUID(request.GetAsyncUUID()).
-		SetSendDataHandler(sendDataHandler)
-
-	topic := request.GetTopic()
-	if topic == "" || request.GetAsyncUUID() == "" {
-		common.LogWarn("PubSub with empty topic/async_uuid", "client_id", clientId, "msg_type", int(request.GetMessageType()))
-		// 空 topic / 空 async_uuid 是**调用方参数错误**，重试同样的请求不会成功，
-		// 因此回 StatusInvalidArgument 而不是可重试类状态码。
-		response.SetResult(common.StatusInvalidArgument, "empty topic or async_uuid")
-		if sendResult := response.Send(); !sendResult.HasValue() {
-			common.LogError("Send pubsub response failed", "error", sendResult.Err)
-		}
-		return
-	}
-
-	ok := false
-	switch request.GetMessageType() {
-	case common.MessageTypeSubscribe:
-		// IPC 上收到的订阅请求几乎总是走**短命控制连接**
-		// （Request.Subscribe 用同步发送，每条请求独占一条连接、读完即关），
-		// 而真正收事件的地址是请求里的 listener async_uuid，不是这条连接。
-		// 若仍按连接回收，订阅会在 ACK 之后立刻被清掉。因此这里把该 owner
-		// 标记为"控制连接"：连接断开时订阅转为进程级而不是删除。
-		owner := SubscriberOwner(clientId)
-		GetGlobalPubSub().MarkOwnerClosed(owner)
-		ok = GetGlobalPubSub().Subscribe(topic, request.GetAsyncUUID(), owner)
-	case common.MessageTypeUnsubscribe:
-		GetGlobalPubSub().Unsubscribe(topic, request.GetAsyncUUID())
-		ok = true
-	}
-
-	if ok {
-		response.SetResult(common.StatusSuccess, "ok")
-	} else {
-		response.SetResult(common.StatusFailure, "subscribe failed")
-	}
-	if sendResult := response.Send(); !sendResult.HasValue() {
-		common.LogError("Send pubsub response failed", "error", sendResult.Err)
-	}
-}
-
-// PublishHandler 处理发布请求：向该主题的所有订阅者（按其监听器 async_uuid）广播一条 kEvent 消息。
-func PublishHandler(request *Request, sendDataHandler SendDataHandler) {
-	topic := request.GetTopic()
-	if topic == "" {
-		common.LogWarn("Publish with empty topic")
-		return
-	}
-
-	contentType, content := request.GetContent()
-	common.LogDebug("PublishHandler", "topic", topic, "content_type", contentType, "content_size", len(content))
-
-	subscribers := GetGlobalPubSub().SubscribersOf(topic)
-	if len(subscribers) == 0 {
-		common.LogDebug("Publish to topic has no subscribers", "topic", topic)
-		return
-	}
-
-	// 将内容类型字符串映射回 ContentType 枚举（未知类型与空串回退到 binary）。
-	//
-	// 这里必须用 TryParseContentType 而不是 ParseContentType：后者对未知值
-	// 回落 Text，而 ParseContentType 的返回值恒为合法枚举，`ct >= 0` 这类
-	// 判断永远成立，会让"未知回退 binary"变成死代码。
-	//
-	// 与 C++ 侧 data_handler.cpp 的 PublishHandler 严格对齐：一方按
-	// text 广播、另一方按 binary 广播，是跨语言可见的语义分歧。
-	ctype := common.ContentTypeBinary
-	if ct, ok := common.TryParseContentType(contentType); ok {
-		ctype = ct
-	}
-
-	// 扇出说明：Go 的 SetContent 只保存切片头（不复制内容），EncodeResponse
-	// 对每帧只做协议层必需的一次拷贝；各订阅者的 event 共享同一份 content
-	// 底层数组，不会随订阅者数量产生额外的内容副本。
-	for _, subscriber := range subscribers {
-		event := NewResponse()
-		event.SetMessageType(common.MessageTypeEvent).
-			SetAsyncUUID(subscriber).
-			SetRoute(request.GetRoute()).
-			SetModule(request.GetModule()).
-			SetTopic(topic).
-			SetContent(ctype, content)
-		if sendResult := event.SendAsync(); !sendResult.HasValue() {
-			common.LogWarn("Send event to subscriber failed, unsubscribing", "subscriber", subscriber, "error", sendResult.Err)
-			// 懒清理：投递失败说明订阅者监听器已失效，移除其订阅，避免持续推送。
-			GetGlobalPubSub().Unsubscribe(topic, subscriber)
-		}
 	}
 }

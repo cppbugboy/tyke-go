@@ -190,21 +190,6 @@ func (r *Response) SetSendDataHandler(handler SendDataHandler) *Response {
 	return r
 }
 
-// SetTopic 设置发布订阅主题名，并返回 r 以支持链式调用。
-func (r *Response) SetTopic(topic string) *Response {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.metadata.SetTopic(topic)
-	return r
-}
-
-// GetTopic 返回发布订阅主题名。
-func (r *Response) GetTopic() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.metadata.GetTopic()
-}
-
 // SetClientId 设置目标客户端 ID，并返回 r 以支持链式调用。
 func (r *Response) SetClientId(clientId common.ClientId) *Response {
 	r.mu.Lock()
@@ -244,7 +229,7 @@ func (r *Response) Send() common.BoolResult {
 	if err != nil {
 		common.LogError("Encode response failed", "error", err)
 		r.isSend.Store(false)
-		return common.ErrBool("encode response failed")
+		return encodeFailureResult("encode response failed", err)
 	}
 	if !r.sendDataHandler(r.clientId, dataVec) {
 		common.LogError("Send data handler failed", "msg_uuid", msgUuid)
@@ -273,13 +258,13 @@ func (r *Response) SendAsync() common.BoolResult {
 	if err != nil {
 		common.LogError("Encode response failed", "error", err)
 		r.isSend.Store(false)
-		return common.ErrBool("encode response failed")
+		return encodeFailureResult("encode response failed", err)
 	}
 	sendResult := GetTransceiver().SendAsync(r.metadata.AsyncUUID, dataVec, uint32(common.DefaultTimeoutMs))
 	if !sendResult.HasValue() {
 		common.LogError("Send async failed", "error", sendResult.Err)
 		r.isSend.Store(false)
-		return common.ErrBool("send async failed: " + sendResult.Err)
+		return common.ErrBoolWithCode(sendResult, common.TransportErrorNone, "send async failed: ")
 	}
 	common.LogDebug("Async response sent successfully", "msg_uuid", msgUuid)
 	return common.OkBool(true)

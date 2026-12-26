@@ -21,7 +21,9 @@ type fakeTransceiver struct {
 
 	// sendResult 控制 Send 的返回值；nil 表示成功。
 	sendResult *common.BoolResult
-	asyncErr   string
+	// asyncResult 控制 SendAsync 的完整返回值（含分类码）；nil 时回退到 asyncErr。
+	asyncResult *common.BoolResult
+	asyncErr    string
 }
 
 func (f *fakeTransceiver) Send(serverName string, request []byte, callback ipc.ClientRecvDataCallback, timeoutMs uint32) common.BoolResult {
@@ -45,6 +47,9 @@ func (f *fakeTransceiver) SendAsync(serverName string, request []byte, timeoutMs
 	f.lastRequest = request
 	f.lastTimeout = timeoutMs
 	f.mu.Unlock()
+	if f.asyncResult != nil {
+		return *f.asyncResult
+	}
 	if f.asyncErr != "" {
 		return common.ErrBool(f.asyncErr)
 	}

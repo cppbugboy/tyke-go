@@ -4,10 +4,20 @@ package core
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/cppbugboy/tyke-go/common"
 )
+
+// encodeFailureResult wraps an encoding error into a BoolResult preserving its
+// machine-readable classification (EncodeFailed=18 / MessageTooLarge=20) and
+// message verbatim (PROTOCOL.md §6.2).
+func encodeFailureResult(prefix string, err error) common.BoolResult {
+	code := common.ErrorCodeOf(err)
+	if code == common.TransportErrorNone {
+		code = common.TransportErrorEncodeFailed
+	}
+	return common.ErrBoolCode(code, prefix+": "+err.Error())
+}
 
 // Request 表示一个 IPC 请求，支持同步和异步
 // 发送模式（发后即忘、回调、Future）。
@@ -60,7 +70,7 @@ func (r *Request) GetMagic() [4]byte {
 	return r.protocolHeader.Magic
 }
 
-// GetMessageType 返回当前请求的消息类型（同步请求/异步/订阅等）。
+// GetMessageType 返回当前请求的消息类型（同步请求/异步请求等）。
 func (r *Request) GetMessageType() common.MessageType {
 	return r.protocolHeader.MsgType
 }
@@ -152,17 +162,6 @@ func (r *Request) GetTimeout() uint64 {
 	return r.metadata.GetTimeout()
 }
 
-// SetTopic 设置发布订阅主题名，并返回 r 以支持链式调用。
-func (r *Request) SetTopic(topic string) *Request {
-	r.metadata.SetTopic(topic)
-	return r
-}
-
-// GetTopic 返回发布订阅主题名。
-func (r *Request) GetTopic() string {
-	return r.metadata.GetTopic()
-}
-
 // applyDefaultModule 在请求未显式设置 module 时填入进程级默认值。
 func (r *Request) applyDefaultModule() {
 	if r.metadata.GetModule() == "" {
@@ -194,7 +193,7 @@ func (r *Request) Send(sendUuid string, response *Response, timeoutMs ...uint32)
 	dataVec, err := EncodeRequest(r)
 	if err != nil {
 		common.LogError("Encode request failed", "error", err)
-		return common.ErrBool("encode request failed")
+		return encodeFailureResult("encode request failed", err)
 	}
 
 	sendResult := GetTransceiver().Send(sendUuid, dataVec, func(recvData []byte) bool {
@@ -204,7 +203,7 @@ func (r *Request) Send(sendUuid string, response *Response, timeoutMs ...uint32)
 	}, tm)
 	if !sendResult.HasValue() {
 		common.LogError("Send request failed", "error", sendResult.Err)
-		return common.ErrBool("send request failed: " + sendResult.Err)
+		return common.ErrBoolWithCode(sendResult, common.TransportErrorNone, "send request failed: ")
 	}
 
 	common.LogDebug("Sync request completed", "msg_uuid", r.GetMsgUUID())
@@ -259,86 +258,10 @@ func (r *Request) SendAsyncWithFuture(sendUuid string, timeoutMs ...uint32) (Res
 	if !result.HasValue() {
 		// 发送失败：删除已注册的 future 条目，避免残留占用 stub 表。
 		RequestStubDeleteFuture(r.metadata.GetMsgUUID())
-		return ResponseFuture{}, fmt.Errorf("%s", result.Err)
+		return ResponseFuture{}, common.NewCodedError(result.Code, result.Err)
 	}
 	common.LogDebug("Future registered", "msg_uuid", r.GetMsgUUID())
 	return future, nil
-}
-
-// Subscribe 订阅主题。发送一条 MessageTypeSubscribe 请求并阻塞等待服务端确认。
-// listenerUuid 是订阅方自己的监听器 UUID，服务端将事件推送到该地址。
-func (r *Request) Subscribe(serverUuid, listenerUuid, topic string, timeoutMs ...uint32) common.BoolResult {
-	tm := uint32(common.DefaultTimeoutMs)
-	if len(timeoutMs) > 0 {
-		tm = timeoutMs[0]
-	}
-	common.LogDebug("Subscribe", "server_uuid", serverUuid, "listener_uuid", listenerUuid, "topic", topic, "timeout", tm)
-	r.metadata.SetTimeout(uint64(tm)).SetTopic(topic).SetAsyncUUID(listenerUuid)
-	r.protocolHeader.MsgType = common.MessageTypeSubscribe
-	if r.metadata.GetMsgUUID() == "" {
-		r.metadata.SetMsgUUID(common.GenerateUUID())
-	}
-	r.metadata.SetTimestamp(common.GenerateTimestamp())
-
-	var response Response
-	r.applyDefaultModule()
-	dataVec, err := EncodeRequest(r)
-	if err != nil {
-		common.LogError("Encode subscribe request failed", "error", err)
-		return common.ErrBool("encode subscribe request failed")
-	}
-	sendResult := GetTransceiver().Send(serverUuid, dataVec, func(recvData []byte) bool {
-		var dataSize uint32
-		return DecodeResponse(recvData, &response, &dataSize)
-	}, tm)
-	if !sendResult.HasValue() {
-		common.LogError("Subscribe request failed", "error", sendResult.Err)
-		return common.ErrBool("subscribe failed: " + sendResult.Err)
-	}
-	common.LogDebug("Subscribe completed", "topic", topic)
-	return common.OkBool(true)
-}
-
-// Unsubscribe 取消订阅主题。发送一条 MessageTypeUnsubscribe 请求并阻塞等待服务端确认。
-// listenerUuid 是订阅方自己的监听器 UUID（与订阅时一致）。
-func (r *Request) Unsubscribe(serverUuid, listenerUuid, topic string, timeoutMs ...uint32) common.BoolResult {
-	tm := uint32(common.DefaultTimeoutMs)
-	if len(timeoutMs) > 0 {
-		tm = timeoutMs[0]
-	}
-	common.LogDebug("Unsubscribe", "server_uuid", serverUuid, "listener_uuid", listenerUuid, "topic", topic, "timeout", tm)
-	r.metadata.SetTimeout(uint64(tm)).SetTopic(topic).SetAsyncUUID(listenerUuid)
-	r.protocolHeader.MsgType = common.MessageTypeUnsubscribe
-	if r.metadata.GetMsgUUID() == "" {
-		r.metadata.SetMsgUUID(common.GenerateUUID())
-	}
-	r.metadata.SetTimestamp(common.GenerateTimestamp())
-
-	var response Response
-	r.applyDefaultModule()
-	dataVec, err := EncodeRequest(r)
-	if err != nil {
-		common.LogError("Encode unsubscribe request failed", "error", err)
-		return common.ErrBool("encode unsubscribe request failed")
-	}
-	sendResult := GetTransceiver().Send(serverUuid, dataVec, func(recvData []byte) bool {
-		var dataSize uint32
-		return DecodeResponse(recvData, &response, &dataSize)
-	}, tm)
-	if !sendResult.HasValue() {
-		common.LogError("Unsubscribe request failed", "error", sendResult.Err)
-		return common.ErrBool("unsubscribe failed: " + sendResult.Err)
-	}
-	common.LogDebug("Unsubscribe completed", "topic", topic)
-	return common.OkBool(true)
-}
-
-// PublishContent 向主题发布内容（即发即弃，服务端广播给订阅者）。
-func (r *Request) PublishContent(serverUuid, topic string, contentType common.ContentType, content []byte, timeoutMs ...uint32) common.BoolResult {
-	common.LogDebug("PublishContent", "server_uuid", serverUuid, "topic", topic, "content_size", len(content))
-	r.SetTopic(topic)
-	r.SetContent(contentType, content)
-	return r.encodeAndSend(serverUuid, common.MessageTypePublish, timeoutMs...)
 }
 
 // encodeAndSend 将请求编码为传输格式并通过 IPC 发送。
@@ -363,13 +286,13 @@ func (r *Request) encodeAndSend(sendUuid string, msgType common.MessageType, tim
 	dataVec, err := EncodeRequest(r)
 	if err != nil {
 		common.LogError("Encode request failed", "error", err)
-		return common.ErrBool("encode request failed")
+		return encodeFailureResult("encode request failed", err)
 	}
 
 	sendResult := GetTransceiver().SendAsync(sendUuid, dataVec, tm)
 	if !sendResult.HasValue() {
 		common.LogError("Send request failed", "error", sendResult.Err)
-		return common.ErrBool("send request failed: " + sendResult.Err)
+		return common.ErrBoolWithCode(sendResult, common.TransportErrorNone, "send request failed: ")
 	}
 
 	common.LogDebug("Request sent successfully", "msg_uuid", r.GetMsgUUID())

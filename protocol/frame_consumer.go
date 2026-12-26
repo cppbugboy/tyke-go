@@ -163,6 +163,7 @@ func (*ClientFrameConsumer) ConsumeClient(state common.FrameState, raw *[]byte, 
 			if len(payload) > 0 {
 				*out = append(*out, payload...)
 			}
+			outcome.Messages = append(outcome.Messages, payload)
 		case MsgDataFragment:
 			totalSize, offset, chunkData, parseErr := ParseFragmentHeader(payload)
 			if parseErr != nil {
@@ -175,9 +176,11 @@ func (*ClientFrameConsumer) ConsumeClient(state common.FrameState, raw *[]byte, 
 				return outcome
 			}
 			if complete {
-				*out = append(*out, cs.reassembly.Buffer...)
+				whole := cs.reassembly.Buffer
+				*out = append(*out, whole...)
 				cs.reassembly = FragmentReassembly{}
 				outcome.GotMessage = true
+				outcome.Messages = append(outcome.Messages, whole)
 			}
 		case MsgBatch:
 			subMsgs, parseErr := ParseBatchPayload(payload)
@@ -185,10 +188,12 @@ func (*ClientFrameConsumer) ConsumeClient(state common.FrameState, raw *[]byte, 
 				outcome.Error = fmt.Errorf("read loop: batch parse failed: %w", parseErr)
 				return outcome
 			}
+			// 批量帧的每个子消息各自是一条逻辑消息，按顺序逐条列出。
 			for _, sub := range subMsgs {
 				*out = append(*out, sub...)
+				outcome.GotMessage = true
+				outcome.Messages = append(outcome.Messages, sub)
 			}
-			outcome.GotMessage = true
 		default:
 			outcome.Error = fmt.Errorf("read loop: unknown frame type: 0x%02X", frameType)
 			return outcome

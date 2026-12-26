@@ -274,14 +274,14 @@ func TestRollbackRemovesOwnMessageNotTail(t *testing.T) {
 		n := uint32(len(b))
 		return &n
 	}
-	if !d.push([]byte("A"), 0, 0, handlerA, scheduleHoldA, false) {
+	if !d.pushBudgeted([]byte("A"), 0, 0, handlerA, scheduleHoldA, false, nil, nil, true) {
 		t.Fatal("push A failed")
 	}
 	<-aRan // A 已开始执行，draining = true
-	if !d.push([]byte("B"), 0, 0, handlerNoop, func(func()) bool {
+	if !d.pushBudgeted([]byte("B"), 0, 0, handlerNoop, func(func()) bool {
 		t.Fatal("schedule must not be called while a leader is draining")
 		return false
-	}, false) {
+	}, false, nil, nil, true) {
 		t.Fatal("push B failed")
 	}
 	close(releaseA)
@@ -305,9 +305,11 @@ func TestRollbackRemovesOwnMessageNotTail(t *testing.T) {
 		return false
 	}
 	pushA2 := make(chan bool, 1)
-	go func() { pushA2 <- d2.push([]byte("A2"), 0, 0, handlerNoop, blockingFailSchedule, false) }()
+	go func() {
+		pushA2 <- d2.pushBudgeted([]byte("A2"), 0, 0, handlerNoop, blockingFailSchedule, false, nil, nil, true)
+	}()
 	<-entered // schedule 已进入、尚未返回 false；d2.draining 为 true
-	if !d2.push([]byte("B2"), 0, 0, handlerNoop, func(func()) bool { return true }, false) {
+	if !d2.pushBudgeted([]byte("B2"), 0, 0, handlerNoop, func(func()) bool { return true }, false, nil, nil, true) {
 		t.Fatal("push B2 failed")
 	}
 	close(failNow)
@@ -344,7 +346,7 @@ func TestRollbackRemovesOwnMessageNotTail(t *testing.T) {
 	var ranB atomic.Int32
 	handlerB := func(b []byte) *uint32 { ranB.Add(1); n := uint32(len(b)); return &n }
 	okSchedule := func(task func()) bool { go task(); return true }
-	if !d2.push([]byte("C2"), 0, 0, handlerB, okSchedule, false) {
+	if !d2.pushBudgeted([]byte("C2"), 0, 0, handlerB, okSchedule, false, nil, nil, true) {
 		t.Fatal("push after rollback failed")
 	}
 	if !waitUntil(func() bool { return ranB.Load() >= 2 }, 2*time.Second) {
@@ -358,7 +360,7 @@ func TestUnconsumedCountsAgainstByteCap(t *testing.T) {
 
 	// 第 1 条 10 字节，回调返回 nil（不完整）→ unconsumed 10 字节。
 	incomplete := func([]byte) *uint32 { return nil }
-	if !d.push(bytes.Repeat([]byte{'a'}, 10), 0, 1000, incomplete, sched, false) {
+	if !d.pushBudgeted(bytes.Repeat([]byte{'a'}, 10), 0, 1000, incomplete, sched, false, nil, nil, true) {
 		t.Fatal("push 1 failed")
 	}
 	if !waitUntil(func() bool {
@@ -369,13 +371,13 @@ func TestUnconsumedCountsAgainstByteCap(t *testing.T) {
 		t.Fatal("unconsumed bytes not retained")
 	}
 	// unconsumed=10，再推 991 字节必须被拒（10+991 > 1000）。
-	if d.push(bytes.Repeat([]byte{'b'}, 991), 0, 1000, incomplete, sched, false) {
+	if d.pushBudgeted(bytes.Repeat([]byte{'b'}, 991), 0, 1000, incomplete, sched, false, nil, nil, true) {
 		t.Fatal("C-3 regression: unconsumed bytes were not counted against the byte cap")
 	}
 	// 990 字节恰好等于上限，应当接受；但会与 unconsumed 合并后交给 handler，
 	// 这里用正常消费的回调清账。
 	consumeAll := func(b []byte) *uint32 { n := uint32(len(b)); return &n }
-	if !d.push(bytes.Repeat([]byte{'c'}, 990), 0, 1000, consumeAll, sched, false) {
+	if !d.pushBudgeted(bytes.Repeat([]byte{'c'}, 990), 0, 1000, consumeAll, sched, false, nil, nil, true) {
 		t.Fatal("C-3 regression: exactly-at-cap push was rejected")
 	}
 	if !waitUntil(func() bool { return d.pendingBytesTotal() == 0 }, 2*time.Second) {
@@ -385,7 +387,7 @@ func TestUnconsumedCountsAgainstByteCap(t *testing.T) {
 	// consumed > size 视为非法：必须整段丢弃，不得写入 unconsumed。
 	d2 := &perConnDispatcher{}
 	bogus := func(b []byte) *uint32 { n := uint32(len(b) + 1); return &n }
-	d2.push([]byte("1234567890"), 0, 1000, bogus, sched, false)
+	d2.pushBudgeted([]byte("1234567890"), 0, 1000, bogus, sched, false, nil, nil, true)
 	if !waitUntil(func() bool {
 		d2.mu.Lock()
 		defer d2.mu.Unlock()

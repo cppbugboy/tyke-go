@@ -78,6 +78,12 @@ type CoreOptions struct {
 	MaxPendingBytesPerClient int
 	// MaxPendingWriteBytesPerClient 是每连接**待写**数据的字节上限
 	MaxPendingWriteBytesPerClient int
+	// MaxPendingBytes 是服务端级**待派发**字节预算（跨连接共享），0 表示不限制。
+	// 与 C++ `ServerOptions::max_pending_bytes`、Rust `os::ServerOptions::max_pending_bytes` 对齐。
+	MaxPendingBytes int
+	// MaxPendingWriteBytes 是服务端级**待写**字节预算（跨连接共享），0 表示不限制。
+	// 与 C++ `ServerOptions::max_pending_write_bytes`、Rust `os::ServerOptions::max_pending_write_bytes` 对齐。
+	MaxPendingWriteBytes int
 	// ReadChunkSize 是单次读缓冲大小（字节）。
 	ReadChunkSize int
 }
@@ -193,6 +199,15 @@ type connState struct {
 	// writeClosed 标记连接已关闭：写 goroutine 看到它不再尝试排空。
 	// 由 writeMu 保护（与 pendingWrite 同一临界区，避免和 append 竞争）。
 	writeClosed bool
+	// closing 标记连接已进入"过载回包排空后关闭"：不再接受新写入
+	// （SendToClient 返回 PeerClosed），写 goroutine 把 pendingWrite 写空后关闭连接。
+	// 由 writeMu 保护。
+	closing bool
+	// reserved 是该连接当前已占用的跨连接/进程写预算字节（仅非豁免连接、非过载回包计费）。
+	// 由 writeMu 保护；实际发送或关闭时按字节归还。
+	reserved int
+	// exempt 标记该连接豁免跨连接/进程预算（逃生路径，仍受每连接限额约束）。
+	exempt atomic.Bool
 	// frameState 是协议层私有的每连接状态（分片重组等），传输层只持有句柄。
 	frameState common.FrameState
 	dispatcher perConnDispatcher
@@ -231,10 +246,53 @@ type serverState struct {
 	callback   ServerRecvDataCallback
 	// connected 记录"已建立连接"的数量
 	connected atomic.Int64
+	// budget 是服务端级容量预算（待派发 / 待写分开计费），每服务端实例一份。
+	// 包含原子计数，必须通过指针访问（serverState 始终以 *serverState 使用）。
+	budget ServerBudget
 }
 
-func newServerState() serverState {
-	return serverState{clients: make(map[ClientId]*connState)}
+func newServerState() *serverState {
+	return &serverState{clients: make(map[ClientId]*connState)}
+}
+
+// SetOptions 设置服务端参数须在 Start 前调用，并同步服务端级预算上限。
+//
+// 覆盖内嵌 serverBase.SetOptions：除保存参数外，把 MaxPendingBytes /
+// MaxPendingWriteBytes 应用到本服务端实例的两个预算计数器（0 = 不限制）。
+func (s *serverState) SetOptions(opts ServerOptions) {
+	s.serverBase.SetOptions(opts)
+	o := s.serverBase.GetOptions()
+	s.budget.Dispatch.SetLimit(int64(o.MaxPendingBytes))
+	s.budget.Write.SetLimit(int64(o.MaxPendingWriteBytes))
+}
+
+// isClosing 报告连接是否已进入"过载回包排空后关闭"。由 writeMu 保护。
+func (ctx *connState) isClosing() bool {
+	ctx.writeMu.Lock()
+	closing := ctx.closing
+	ctx.writeMu.Unlock()
+	return closing
+}
+
+// SetConnectionExempt 设置某连接是否豁免跨连接/进程预算（逃生路径）。
+//
+// 豁免只跳过服务端级/进程级预算，仍受每连接条数/字节/写队列限额约束。
+// 返回 false 表示连接不存在。与 C++ `IpcServer::SetConnectionExempt`、
+// Rust `Server::set_connection_exempt` 同构。
+func (s *serverState) SetConnectionExempt(id ClientId, exempt bool) bool {
+	s.mu.Lock()
+	ctx, ok := s.clients[id]
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	ctx.exempt.Store(exempt)
+	return true
+}
+
+// GetBudgetSnapshot 返回服务端级预算快照（审计/诊断用）。
+func (s *serverState) GetBudgetSnapshot() ServerBudgetSnapshot {
+	return s.budget.Snapshot()
 }
 
 // setCallback 设置服务端数据回调（线程安全）。
@@ -300,15 +358,43 @@ func (s *serverState) registerClient(conn net.Conn, lookup func(net.Conn) PeerCr
 }
 
 // handleClient 是每条连接的读循环，两个平台共用。
+//
+// 按 Go io.Reader 契约：Read 同时返回 n>0 与 err 时先消费全部有效字节
+// （解析/派发完整帧），再处理错误；对端发送数据后立即关闭连接不会丢最后一批消息。
 func (s *serverState) handleClient(cid ClientId, ctx *connState, running func() bool) {
 	common.LogInfo("Server handling client connection", "client_id", cid)
 	for running() {
+		if ctx.isClosing() {
+			// 过载回包已入队：不再读取后续帧，由写 goroutine 写完回包后关闭。
+			return
+		}
 		// 服务端不设读超时（阻塞等对端数据），与 C++ 侧的无限等待一致。
 		if len(ctx.readBuf) == 0 {
 			ctx.readBuf = make([]byte, s.currentOptions().ReadChunkSize)
 		}
 		n, err := ctx.conn.Read(ctx.readBuf)
+		if n > 0 {
+			common.LogDebug("Server read from client", "client_id", cid, "bytes", n)
+			ctx.rawRecvBuf = append(ctx.rawRecvBuf, ctx.readBuf[:n]...)
+			if !s.processFrames(cid, ctx) {
+				common.LogError("Server processFrames failed for client", "client_id", cid)
+				if ctx.isClosing() {
+					// 过载回包已入队（或连接已被写 goroutine 关闭），
+					// 不能在这里 closeClient，否则回包会被丢弃。
+					return
+				}
+				s.closeClient(cid)
+				return
+			}
+			if ctx.isClosing() {
+				return
+			}
+		}
 		if err != nil {
+			// 过载回包尚在写出时对端关闭读端：交给写 goroutine 收尾。
+			if ctx.isClosing() {
+				return
+			}
 			// 对端有序关闭（EOF / net.ErrClosed）是正常生命周期，不该记 ERROR。
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				common.LogDebug("Client closed connection", "client_id", cid)
@@ -319,10 +405,10 @@ func (s *serverState) handleClient(cid ClientId, ctx *connState, running func() 
 			s.closeClient(cid)
 			return
 		}
-		common.LogDebug("Server read from client", "client_id", cid, "bytes", n)
-		ctx.rawRecvBuf = append(ctx.rawRecvBuf, ctx.readBuf[:n]...)
-		if !s.processFrames(cid, ctx) {
-			common.LogError("Server processFrames failed for client", "client_id", cid)
+		if n == 0 {
+			if ctx.isClosing() {
+				return
+			}
 			s.closeClient(cid)
 			return
 		}
@@ -390,6 +476,12 @@ type serverBase struct {
 	onCreds    func(ClientId, PeerCredentials)
 	peerLookup func(any) PeerCredentials
 	onOverload ClientOverloadCallback
+	// callbackGIDs 记录正在执行服务端回调的 goroutine，用于拒绝回调内 Stop。
+	callbackGIDs map[uint64]int
+	// overloadTargets 记录正在执行过载回调的 goroutine → 被回调的 ClientId，
+	// 供 SendToClient 识别"过载回包"（免跨连接/进程写预算，入队后连接进入
+	// closing）。由 cbMu 保护；与 C++ g_overload_target、Rust 过载回调作用域同构。
+	overloadTargets map[uint64]ClientId
 }
 
 // initBase 初始化内嵌的共用状态。
@@ -458,8 +550,41 @@ func (b *serverBase) notifyOverload(cid ClientId, rawMsg []byte) bool {
 			common.LogError("Overload callback panicked", "client_id", cid, "panic", r)
 		}
 	}()
+	b.enterCallback()
+	defer b.leaveCallback()
+	gid := currentGoroutineID()
+	if gid != 0 {
+		b.cbMu.Lock()
+		if b.overloadTargets == nil {
+			b.overloadTargets = make(map[uint64]ClientId)
+		}
+		prev, existed := b.overloadTargets[gid]
+		b.overloadTargets[gid] = cid
+		b.cbMu.Unlock()
+		defer func() {
+			b.cbMu.Lock()
+			if existed {
+				b.overloadTargets[gid] = prev
+			} else {
+				delete(b.overloadTargets, gid)
+			}
+			b.cbMu.Unlock()
+		}()
+	}
 	cb(cid, rawMsg)
 	return true
+}
+
+// isOverloadTarget 报告当前 goroutine 是否正在为该 clientId 执行过载回调。
+func (b *serverBase) isOverloadTarget(cid ClientId) bool {
+	gid := currentGoroutineID()
+	if gid == 0 {
+		return false
+	}
+	b.cbMu.Lock()
+	target, ok := b.overloadTargets[gid]
+	b.cbMu.Unlock()
+	return ok && target == cid
 }
 
 // notifyConnected 触发连接建立回调，带 recover 保护。
@@ -475,6 +600,8 @@ func (b *serverBase) notifyConnected(cid ClientId) {
 			common.LogError("Connected callback panicked", "client_id", cid, "panic", r)
 		}
 	}()
+	b.enterCallback()
+	defer b.leaveCallback()
 	cb(cid)
 }
 
@@ -491,6 +618,8 @@ func (b *serverBase) notifyDisconnected(cid ClientId) {
 			common.LogError("Disconnected callback panicked", "client_id", cid, "panic", r)
 		}
 	}()
+	b.enterCallback()
+	defer b.leaveCallback()
 	cb(cid)
 }
 
@@ -513,5 +642,7 @@ func (b *serverBase) notifyCredentials(cid ClientId, lookup func() PeerCredentia
 			common.LogError("Credentials callback panicked", "client_id", cid, "panic", r)
 		}
 	}()
+	b.enterCallback()
+	defer b.leaveCallback()
 	cb(cid, creds)
 }

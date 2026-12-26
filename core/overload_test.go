@@ -58,15 +58,13 @@ func TestReplyOverloaded_SyncRequest(t *testing.T) {
 	}
 }
 
-// TestReplyOverloaded_IgnoresNonRequest 验证响应/事件类消息不会被回包，
+// TestReplyOverloaded_IgnoresNonRequest 验证响应/未知消息不会被回包，
 // 避免回声风暴。
 func TestReplyOverloaded_IgnoresNonRequest(t *testing.T) {
 	for _, msgType := range []common.MessageType{
 		common.MessageTypeResponse,
 		common.MessageTypeResponseAsync,
-		common.MessageTypeEvent,
-		common.MessageTypePublish,
-		common.MessageTypeSubscribe,
+		common.MessageType(99), // 未知
 	} {
 		response := NewResponse().
 			SetMessageType(msgType).

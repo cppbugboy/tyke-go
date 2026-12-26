@@ -1,8 +1,8 @@
-// Command client 是完整功能客户端示例：四种发送方式 + 发布/订阅。
+// Command client 是完整功能客户端示例：四种发送方式 + 请求/响应。
 //
 // # 这个示例想说明什么
 //
-//  1. 客户端为什么也要 Start：异步响应/事件是**投递到本地监听地址**的，
+//  1. 客户端为什么也要 Start：异步响应是**投递到本地监听地址**的，
 //     所以客户端本身也要起一个 IPC 服务端（监听 -listener）。
 //  2. 四种发送方式各自的语义和适用场景：
 //     Send                 同步发送，阻塞拿响应 —— 最常见的 RPC
@@ -10,7 +10,6 @@
 //     SendAsyncWithFunc    发送后注册回调，响应到达时执行
 //     SendAsyncWithFuture  发送后拿到 Future，由调用方决定何时等待
 //  3. 请求超时的两种表现（客户端超时 vs 服务端回 StatusTimeout）。
-//  4. 发布/订阅：订阅 → 发布 → 退订，事件在本地按 topic 分发。
 //
 // # 运行方式
 //
@@ -31,9 +30,6 @@ import (
 const (
 	defaultAddr     = "tyke_demo_server"
 	defaultListener = "tyke_demo_client"
-
-	// demoTopic 是发布/订阅演示使用的主题（与 C++ 示例保持一致，便于对照）。
-	demoTopic = "/demo/orders"
 )
 
 // title 打印分段标题，让 all 模式的输出好读。
@@ -226,49 +222,16 @@ func demoFuture(addr, listener string) {
 }
 
 // ============================================================================
-// 8. 发布/订阅
-// ============================================================================
-//
-// 订阅时声明的 listener 是**事件投递地址**，不是发起订阅的那条连接。
-// 服务端发布时会向该地址的监听者推送 kEvent，由本地事件处理器接收。
-func demoPubSub(addr, listener string) {
-	title("8. 发布/订阅")
-
-	request := core.NewRequest()
-
-	if r := request.Subscribe(addr, listener, demoTopic); !r.HasValue() {
-		fmt.Printf("[pubsub] subscribe failed: %s\n", r.Err)
-		return
-	}
-	fmt.Printf("[pubsub] subscribed topic=%s\n", demoTopic)
-
-	// 发布是即发即弃：服务端广播给该 topic 的所有订阅者。
-	if r := request.PublishContent(addr, demoTopic, common.ContentTypeJson, []byte(`{"order":1}`)); !r.HasValue() {
-		fmt.Printf("[pubsub] publish failed: %s\n", r.Err)
-	}
-	fmt.Println("[pubsub] published")
-
-	// 事件是异步投递的，留一点时间让本地事件处理器打印出来（仅示例需要）。
-	time.Sleep(500 * time.Millisecond)
-
-	if r := request.Unsubscribe(addr, listener, demoTopic); !r.HasValue() {
-		fmt.Printf("[pubsub] unsubscribe failed: %s\n", r.Err)
-		return
-	}
-	fmt.Println("[pubsub] unsubscribed")
-}
-
-// ============================================================================
 // main
 // ============================================================================
 
 func main() {
 	addr := flag.String("addr", defaultAddr, "目标服务端 IPC 服务名")
-	listener := flag.String("listener", defaultListener, "订阅/异步响应使用的本端监听名")
+	listener := flag.String("listener", defaultListener, "异步响应使用的本端监听名")
 	flag.Parse()
 
 	// ========================================================================
-	// 客户端也要起服务端：异步响应/事件都投递到 listener 地址
+	// 客户端也要起服务端：异步响应投递到 listener 地址
 	// ========================================================================
 	framework := core.App()
 	framework.SetOptions(core.FrameworkOptions{AllowNonUUIDName: true})
@@ -282,17 +245,6 @@ func main() {
 		// 返回值 false 表示"已经关闭过"，不是错误。
 		_ = framework.Shutdown()
 	}()
-
-	// ========================================================================
-	// 事件处理器：按 topic 注册的优先，全局处理器兜底
-	// ========================================================================
-	core.SetGlobalEventHandler(func(topic string, content []byte) {
-		fmt.Printf("[event:global] topic=%s body=%s\n", topic, string(content))
-	})
-	core.SubscribeEventHandler(demoTopic, func(topic string, content []byte) {
-		fmt.Printf("[event:topic] topic=%s body=%s\n", topic, string(content))
-	})
-	defer core.UnsubscribeEventHandler(demoTopic)
 
 	// 响应路由器：即发即弃的 ResponseAsync 会按路由分发到这里。
 	core.GetResponseRouter().GetRoot().
@@ -313,9 +265,8 @@ func main() {
 	demoFireAndForget(*addr, *listener)
 	demoCallback(*addr, *listener)
 	demoFuture(*addr, *listener)
-	demoPubSub(*addr, *listener)
 
-	// 给异步投递（事件/即发即弃响应）留一点打印时间，然后正常关闭。
+	// 给异步投递（即发即弃响应）留一点打印时间，然后正常关闭。
 	time.Sleep(500 * time.Millisecond)
 	fmt.Println("\nclient done")
 }

@@ -34,7 +34,14 @@ import (
 func main() {
 	addr := flag.String("addr", "tyke_demo_echo", "IPC 服务名")
 	maxConn := flag.Int("max-conn", 64, "最大并发连接数，0 表示不限制")
+	transport := flag.String("transport", "auto", "Windows 传输后端：auto|afunix|pipe（Linux 固定 epoll 套接字）")
 	flag.Parse()
+
+	if err := selectTransport(*transport); err != nil {
+		fmt.Fprintf(os.Stderr, "transport: %v\n", err)
+		os.Exit(2)
+	}
+	fmt.Printf("[echo_server] transport=%s\n", transportName())
 
 	// ========================================================================
 	// 服务端参数

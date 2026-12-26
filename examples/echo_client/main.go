@@ -157,7 +157,14 @@ func main() {
 	addr := flag.String("addr", "tyke_demo_echo", "目标服务端 IPC 服务名")
 	mode := flag.String("mode", "long", "long | short | large")
 	count := flag.Int("count", 20, "long/short 模式的消息条数")
+	transport := flag.String("transport", "auto", "Windows 传输后端：auto|afunix|pipe（Linux 固定 epoll 套接字）")
 	flag.Parse()
+
+	if err := selectTransport(*transport); err != nil {
+		fmt.Fprintf(os.Stderr, "transport: %v\n", err)
+		os.Exit(2)
+	}
+	fmt.Printf("[echo_client] transport=%s\n", transportName())
 
 	var code int
 	switch *mode {

@@ -6,6 +6,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/cppbugboy/tyke-go/common"
 )
@@ -24,50 +25,94 @@ func NewResponseMetadata() ResponseMetadata {
 }
 
 // MarshalJSON 将元数据编码为协议要求的 JSON（含自定义 headers）。
+//
+// 保留键集合（请求 7 键 ∪ 响应 9 键）永远以已知字段为准。status 越界
+// 或 header 值不在协议支持域内返回 EncodeFailed(18)。
 func (r ResponseMetadata) MarshalJSON() ([]byte, error) {
-	raw := map[string]any{
-		"module":       r.Module,
-		"async_uuid":   r.AsyncUUID,
-		"msg_uuid":     r.MsgUUID,
-		"route":        r.Route,
-		"content_type": r.ContentType,
-		"timestamp":    r.Timestamp,
-		"timeout":      r.Timeout,
-		"status":       r.Status,
-		"reason":       r.Reason,
-		"topic":        r.Topic,
+	if !statusInRange(r.Status) {
+		return nil, common.NewCodedErrorf(common.TransportErrorEncodeFailed,
+			"metadata field \"status\" out of range [0, %d]: %d", uint64(0xFFFFFFFF), r.Status)
 	}
-	for k, v := range r.HeadersMap {
-		if _, exists := raw[k]; !exists {
-			raw[k] = v.Value()
+	raw := make(map[string]json.RawMessage, 9+len(r.HeadersMap))
+	strFields := []struct {
+		key string
+		val string
+	}{
+		{"module", r.Module},
+		{"async_uuid", r.AsyncUUID},
+		{"msg_uuid", r.MsgUUID},
+		{"route", r.Route},
+		{"content_type", r.ContentType},
+		{"timestamp", r.Timestamp},
+		{"reason", r.Reason},
+	}
+	for _, f := range strFields {
+		enc, err := encodeMetadataStringField(f.key, f.val)
+		if err != nil {
+			return nil, err
 		}
+		raw[f.key] = enc
+	}
+	raw["timeout"] = json.RawMessage(fmt.Sprintf("%d", r.Timeout))
+	raw["status"] = json.RawMessage(fmt.Sprintf("%d", r.Status))
+	if err := addHeaderFields(raw, r.HeadersMap); err != nil {
+		return nil, err
 	}
 	return json.Marshal(raw)
 }
 
+// UnmarshalJSON 解码元数据 JSON：严格校验已知字段类型/范围与数值域；
+// 未知键按任意 JSON 值结构化保留；上一次解码留下的 headers 被整体替换。
 func (r *ResponseMetadata) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
+	raw, err := decodeMetadataObject(data)
+	if err != nil {
 		return err
 	}
-	r.Module = jsonStringField(raw, "module")
-	r.AsyncUUID = jsonStringField(raw, "async_uuid")
-	r.MsgUUID = jsonStringField(raw, "msg_uuid")
-	r.Route = jsonStringField(raw, "route")
-	r.ContentType = jsonStringField(raw, "content_type")
-	r.Timestamp = jsonStringField(raw, "timestamp")
-	r.Timeout = jsonUint64Field(raw, "timeout")
-	r.Status = jsonIntField(raw, "status")
-	r.Reason = jsonStringField(raw, "reason")
-	r.Topic = jsonStringField(raw, "topic")
-	if r.HeadersMap == nil {
-		r.HeadersMap = make(map[string]common.JsonValueHolder)
+	var module, asyncUUID, msgUUID, route, contentType, timestamp, reason string
+	if module, err = strictJSONStringField(raw, "module"); err != nil {
+		return err
 	}
-	for k, v := range raw {
-		if !isReservedMetadataKey(k) {
-			r.HeadersMap[k] = common.JsonToVariant(v)
-		}
+	if asyncUUID, err = strictJSONStringField(raw, "async_uuid"); err != nil {
+		return err
 	}
+	if msgUUID, err = strictJSONStringField(raw, "msg_uuid"); err != nil {
+		return err
+	}
+	if route, err = strictJSONStringField(raw, "route"); err != nil {
+		return err
+	}
+	if contentType, err = strictJSONStringField(raw, "content_type"); err != nil {
+		return err
+	}
+	if timestamp, err = strictJSONStringField(raw, "timestamp"); err != nil {
+		return err
+	}
+	var timeout uint64
+	if timeout, err = strictJSONUint64Field(raw, "timeout"); err != nil {
+		return err
+	}
+	var status int64
+	if status, err = strictJSONInt64Field(raw, "status", 0, 0xFFFFFFFF); err != nil {
+		return err
+	}
+	if reason, err = strictJSONStringField(raw, "reason"); err != nil {
+		return err
+	}
+	headers, err := decodeHeaderFields(raw)
+	if err != nil {
+		return err
+	}
+
+	r.Module = module
+	r.AsyncUUID = asyncUUID
+	r.MsgUUID = msgUUID
+	r.Route = route
+	r.ContentType = contentType
+	r.Timestamp = timestamp
+	r.Timeout = timeout
+	r.Status = int(status)
+	r.Reason = reason
+	r.HeadersMap = headers
 	return nil
 }
 
@@ -96,7 +141,7 @@ func (r *ResponseMetadata) SetReason(reason string) *ResponseMetadata {
 // ResponseMetadataKnownKeys lists the JSON keys that are reserved for known fields.
 var responseMetadataKnownKeys = map[string]bool{
 	"module": true, "async_uuid": true, "msg_uuid": true, "route": true,
-	"content_type": true, "timestamp": true, "timeout": true, "status": true, "reason": true, "topic": true,
+	"content_type": true, "timestamp": true, "timeout": true, "status": true, "reason": true,
 }
 
 // FromJsonString 从 JSON 字符串解码元数据。

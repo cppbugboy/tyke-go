@@ -44,7 +44,7 @@ func (c *IPCConnection) Connect(serverName string, timeoutMs uint32) common.Bool
 	result := c.impl.Connect(serverName, timeoutMs)
 	if !result.HasValue() {
 		common.LogError("Connect failed", "error", result.Err)
-		return common.ErrBoolCode(common.TransportErrorConnectFailed, "connect failed: "+result.Err)
+		return common.ErrBoolWithCode(result, common.TransportErrorConnectFailed, "connect failed: ")
 	}
 	common.LogDebug("Connected to server", "server_name", serverName)
 	return common.OkBool(true)
@@ -56,7 +56,7 @@ func (c *IPCConnection) Write(data []byte, timeoutMs uint32) common.BoolResult {
 	result := c.impl.Write(data, timeoutMs)
 	if !result.HasValue() {
 		common.LogError("Write failed", "error", result.Err)
-		return common.ErrBoolCode(common.TransportErrorWriteFailed, "write failed: "+result.Err)
+		return common.ErrBoolWithCode(result, common.TransportErrorWriteFailed, "write failed: ")
 	}
 	return common.OkBool(true)
 }
@@ -68,7 +68,7 @@ func (c *IPCConnection) WriteFrame(frame []byte, timeoutMs uint32) common.BoolRe
 	result := c.impl.WriteFrame(frame, timeoutMs)
 	if !result.HasValue() {
 		common.LogError("WriteFrame failed", "error", result.Err)
-		return common.ErrBoolCode(common.TransportErrorWriteFailed, "write frame failed: "+result.Err)
+		return common.ErrBoolWithCode(result, common.TransportErrorWriteFailed, "write frame failed: ")
 	}
 	return common.OkBool(true)
 }
@@ -141,7 +141,7 @@ func IPCClientSend(serverName string, request []byte, callback ClientRecvDataCal
 	}
 	if writeResult := conn.Write(request, tm); !writeResult.HasValue() {
 		common.LogError("IPC client sending data write failed", "error", writeResult.Err)
-		return common.ErrBoolCode(common.TransportErrorWriteFailed, "send: "+writeResult.Err)
+		return common.ErrBoolWithCode(writeResult, common.TransportErrorWriteFailed, "send: ")
 	}
 	// 把"是否已收到匹配响应"编码进回调：不匹配时返回 false，ReadLoop 继续读。
 	wrapped := callback
@@ -163,6 +163,8 @@ func IPCClientSend(serverName string, request []byte, callback ClientRecvDataCal
 			code = common.TransportErrorReadTimeout
 		case ReadLoopPeerClosed:
 			code = common.TransportErrorPeerClosed
+		case ReadLoopClosedByLocal:
+			code = common.TransportErrorNotConnected
 		}
 		return common.ErrBoolCode(code, "send: "+readResult.Err)
 	}
@@ -188,7 +190,7 @@ func IPCClientSendAsync(serverName string, request []byte, timeoutMs ...uint32) 
 	if writeResult := conn.Write(request, effectiveIOTimeout(conn, tm)); !writeResult.HasValue() {
 		common.LogError("IPC client sending dataAsync write failed", "error", writeResult.Err)
 		pool.Release(conn, true)
-		return common.ErrBool("send async: write failed")
+		return common.ErrBoolWithCode(writeResult, common.TransportErrorWriteFailed, "send async: ")
 	}
 
 	// 成功路径归还连接以复用（与 C++ RAII Release(conn,false) 行为对齐）
@@ -208,7 +210,12 @@ func IPCClientSendBatch(serverName string, msgs [][]byte, timeoutMs ...uint32) c
 	batchPayload, err := protocol.BuildBatchPayload(msgs)
 	if err != nil {
 		common.LogError("IPC client batch build failed", "error", err)
-		return common.ErrBoolCode(common.TransportErrorPoolExhausted, "send batch: "+err.Error())
+		code := common.TransportErrorInvalidArgument
+		msg := err.Error()
+		if strings.Contains(msg, "size") || strings.Contains(msg, "exceeds") {
+			code = common.TransportErrorMessageTooLarge
+		}
+		return common.ErrBoolCode(code, "send batch: "+msg)
 	}
 	frame := protocol.BuildFrame(protocol.MsgBatch, batchPayload)
 
@@ -224,7 +231,7 @@ func IPCClientSendBatch(serverName string, msgs [][]byte, timeoutMs ...uint32) c
 	if writeResult := conn.WriteFrame(frame, effectiveIOTimeout(conn, tm)); !writeResult.HasValue() {
 		common.LogError("IPC client batch write failed", "error", writeResult.Err)
 		pool.Release(conn, true)
-		return common.ErrBool("send batch: " + writeResult.Err)
+		return common.ErrBoolWithCode(writeResult, common.TransportErrorWriteFailed, "send batch: ")
 	}
 
 	// 即发即弃：写完后归还连接复用。

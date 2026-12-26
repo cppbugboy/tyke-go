@@ -460,6 +460,9 @@ func (cp *CoroutinePool) executeTask(task *TaskWrapper) {
 	defer func() {
 		atomic.AddInt32(&cp.activeTasks, -1)
 		cp.recordTaskCompletion(task)
+		// 每完成一个任务做一次 O(1) 的延迟排空唤醒尝试（不阻塞、不抛）。
+		// 与 C++ 侧 ThreadPool 完成后调用 TransportWakeDeferredDispatch 同构。
+		common.SafeTransportWakeDeferredDispatch()
 	}()
 
 	defer func() {

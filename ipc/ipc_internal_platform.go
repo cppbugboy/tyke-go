@@ -56,6 +56,17 @@ type RunningReporter interface {
 	IsRunning() bool
 }
 
+// BudgetController 由支持服务端级容量预算的实现满足（可选能力）。
+//
+// SetConnectionExempt 设置某连接是否豁免跨连接/进程预算（逃生路径，仍受
+// 每连接限额约束），连接不存在返回 false；GetBudgetSnapshot 返回服务端级
+// 待派发 / 待写预算快照（审计/诊断用）。与 C++ `IpcServer::SetConnectionExempt`
+// / `GetBudgetSnapshot`、Rust `Server::set_connection_exempt` 同构。
+type BudgetController interface {
+	SetConnectionExempt(id ClientId, exempt bool) bool
+	GetBudgetSnapshot() ServerBudgetSnapshot
+}
+
 // ClientOverloadCallback 是背压回调：一条消息因队列超限无法派发时调用。
 //
 // 参数为"原始逻辑消息字节"（28B 头 + 元数据 + 内容）。ipc 层不能依赖 core，

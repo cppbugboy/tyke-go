@@ -3,8 +3,9 @@
 // # CLI 契约（与 C++/Rust runner 逐字一致）
 //
 //	wire_runner decode --hex <HEX>
+//	wire_runner semantic --hex <HEX>
 //
-// 输出单行 JSON：
+// decode 输出单行 JSON：
 //
 //	{"outcome":"ok","consumed":47,"discard":0,"msg_type":1,
 //	 "metadata_len":17,"metadata_fnv":"0x…","content_len":10,"content_fnv":"0x…"}
@@ -13,6 +14,16 @@
 //
 // 判定**只来自** core.DecodeRequest（被测的真实解码器）；指纹按 PROTOCOL.md 的
 // 布局对输入原始切片计算（不做重新序列化，避免 JSON 转义差异干扰）。
+//
+// semantic（PROTOCOL.md §6）：按线协议头 msg_type 选择方向（5–8 为
+// Response，其余为 Request），用真实解码器解码、经 Request/Response 业务对象
+// 再经真实编码器编码，输出单行 JSON：
+//
+//	{"outcome":"ok","msg_type":1,"consumed":47,"discard":0,"reencoded_hex":"…"}
+//	{"outcome":"encode_failed","msg_type":1,"consumed":47,"discard":0,
+//	 "encode_error_code":18,"encode_error_reason":"…"}
+//	{"outcome":"invalid","msg_type":1,"consumed":0,"discard":47,"reason":"…"}
+//	{"outcome":"incomplete","msg_type":0,"consumed":0,"discard":0}
 //
 // 退出码：0 正常；2 用法错误；3 hex 非法。
 package main
@@ -23,6 +34,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/cppbugboy/tyke-go/common"
 	"github.com/cppbugboy/tyke-go/core"
 )
 
@@ -47,14 +59,80 @@ func fail(code int, format string, args ...any) {
 	os.Exit(code)
 }
 
+// semanticPayload 是 semantic 子命令的输出（deferred/omitempty 字段同 C++/Rust 约定）。
+type semanticPayload struct {
+	Outcome           string `json:"outcome"`
+	MsgType           uint32 `json:"msg_type"`
+	Consumed          uint32 `json:"consumed"`
+	Discard           uint32 `json:"discard"`
+	ReencodedHex      string `json:"reencoded_hex,omitempty"`
+	EncodeErrorCode   int    `json:"encode_error_code,omitempty"`
+	EncodeErrorReason string `json:"encode_error_reason,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+}
+
+func runSemantic(data []byte) {
+	wireType := uint32(0)
+	if len(data) >= headerSize {
+		wireType = leU32(data, 4)
+	}
+	isResponse := wireType >= 5 && wireType <= 8
+
+	var (
+		ok     bool
+		size   uint32
+		encode func() ([]byte, error)
+	)
+	if isResponse {
+		response := core.NewResponse()
+		ok = core.DecodeResponse(data, response, &size)
+		encode = func() ([]byte, error) { return core.EncodeResponse(response) }
+	} else {
+		request := core.NewRequest()
+		ok = core.DecodeRequest(data, request, &size)
+		encode = func() ([]byte, error) { return core.EncodeRequest(request) }
+	}
+
+	var out semanticPayload
+	switch {
+	case !ok && size == 0:
+		out = semanticPayload{Outcome: "incomplete", MsgType: wireType}
+	case !ok:
+		out = semanticPayload{Outcome: "invalid", MsgType: wireType, Discard: size,
+			Reason: "decoder rejected the frame"}
+	default:
+		reencoded, err := encode()
+		if err != nil {
+			out = semanticPayload{Outcome: "encode_failed", MsgType: wireType, Consumed: size,
+				EncodeErrorCode: int(common.ErrorCodeOf(err)), EncodeErrorReason: err.Error()}
+		} else {
+			out = semanticPayload{Outcome: "ok", MsgType: wireType, Consumed: size,
+				ReencodedHex: hex.EncodeToString(reencoded)}
+		}
+	}
+
+	line, err := json.Marshal(out)
+	if err != nil {
+		fail(5, "marshal: %v", err)
+	}
+	fmt.Println(string(line))
+}
+
 func main() {
-	if len(os.Args) < 4 || os.Args[1] != "decode" || os.Args[2] != "--hex" {
-		fail(2, "usage: wire_runner decode --hex <HEX>")
+	isDecode := len(os.Args) >= 4 && os.Args[1] == "decode"
+	isSemantic := len(os.Args) >= 4 && os.Args[1] == "semantic"
+	if (!isDecode && !isSemantic) || os.Args[2] != "--hex" {
+		fail(2, "usage: wire_runner <decode|semantic> --hex <HEX>")
 	}
 
 	data, err := hex.DecodeString(os.Args[3])
 	if err != nil {
 		fail(3, "invalid hex: %v", err)
+	}
+
+	if isSemantic {
+		runSemantic(data)
+		return
 	}
 
 	request := core.NewRequest()

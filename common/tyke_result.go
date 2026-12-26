@@ -4,6 +4,11 @@
 // 表示一个成功的值或一个错误字符串。
 package common
 
+import (
+	"errors"
+	"fmt"
+)
+
 // TransportErrorCode 是传输层错误的分类码。
 //
 // 与 C++ 侧 tyke::TransportErrorCode 使用同一张表，跨语言一致。
@@ -19,6 +24,24 @@ const (
 	TransportErrorProtocol      TransportErrorCode = 5 // 协议错误
 	TransportErrorPoolExhausted TransportErrorCode = 6 // 连接池耗尽
 	TransportErrorNotConnected  TransportErrorCode = 7 // 连接未建立或已失效
+
+	// 以下与 C++ InternalErrorCode 的 8..21 对齐（不参与线上协议，只是
+	// SDK 内部/对外失败分类）。保持 0..7 与 C++ TransportErrorCode 的数值
+	// 一一对应，arch_guard.py 的 0..7 对齐检查不受影响。
+	TransportErrorInvalidArgument TransportErrorCode = 8  // 调用方参数非法（重试无效）
+	TransportErrorNotInitialized  TransportErrorCode = 9  // 组件尚未初始化
+	TransportErrorAlreadyStarted  TransportErrorCode = 10 // 重复启动
+	TransportErrorAlreadyStopped  TransportErrorCode = 11 // 已停止/正在停止
+	TransportErrorTimeout         TransportErrorCode = 12 // 等待超时（非读超时）
+	TransportErrorCanceled        TransportErrorCode = 13 // 被取消
+	TransportErrorNotFound        TransportErrorCode = 14 // 目标不存在（客户端/路由/键）
+	TransportErrorNotSupported    TransportErrorCode = 15 // 当前实现不支持
+	TransportErrorVersionMismatch TransportErrorCode = 16 // 协议版本不兼容
+	TransportErrorInternal        TransportErrorCode = 17 // 内部错误
+	TransportErrorEncodeFailed    TransportErrorCode = 18 // 编码失败
+	TransportErrorDecodeFailed    TransportErrorCode = 19 // 解码失败
+	TransportErrorMessageTooLarge TransportErrorCode = 20 // 超出协议长度上限
+	TransportErrorOverloaded      TransportErrorCode = 21 // 背压拒绝
 )
 
 // TransportErrorCodeName 返回错误码的可读名称（与 C++ 侧一致）。
@@ -40,6 +63,34 @@ func TransportErrorCodeName(code TransportErrorCode) string {
 		return "pool_exhausted"
 	case TransportErrorNotConnected:
 		return "not_connected"
+	case TransportErrorInvalidArgument:
+		return "invalid_argument"
+	case TransportErrorNotInitialized:
+		return "not_initialized"
+	case TransportErrorAlreadyStarted:
+		return "already_started"
+	case TransportErrorAlreadyStopped:
+		return "already_stopped"
+	case TransportErrorTimeout:
+		return "timeout"
+	case TransportErrorCanceled:
+		return "canceled"
+	case TransportErrorNotFound:
+		return "not_found"
+	case TransportErrorNotSupported:
+		return "not_supported"
+	case TransportErrorVersionMismatch:
+		return "version_mismatch"
+	case TransportErrorInternal:
+		return "internal"
+	case TransportErrorEncodeFailed:
+		return "encode_failed"
+	case TransportErrorDecodeFailed:
+		return "decode_failed"
+	case TransportErrorMessageTooLarge:
+		return "message_too_large"
+	case TransportErrorOverloaded:
+		return "overloaded"
 	default:
 		return "unknown"
 	}
@@ -48,7 +99,8 @@ func TransportErrorCodeName(code TransportErrorCode) string {
 // IsRetryableTransportError 判断某个传输错误是否值得重试。
 func IsRetryableTransportError(code TransportErrorCode) bool {
 	switch code {
-	case TransportErrorReadTimeout, TransportErrorPeerClosed, TransportErrorPoolExhausted:
+	case TransportErrorReadTimeout, TransportErrorPeerClosed, TransportErrorPoolExhausted,
+		TransportErrorTimeout, TransportErrorCanceled, TransportErrorOverloaded:
 		return true
 	default:
 		return false
@@ -103,4 +155,85 @@ func OkBool(value bool) BoolResult {
 // ErrBool 创建一个失败的 BoolResult。
 func ErrBool(err string) BoolResult {
 	return Err[bool](err)
+}
+
+// ErrBoolWithCode 将具有分类码的结果包装成带前缀的新错误：
+// 保留底层机器可读分类（result.Code），仅在底层未分类时使用 fallback。
+//
+// 用于 SDK 封装层（IPCServer.Start/SendToClient、IPCConnection.Write 等）
+// 不再把 NotConnected/Overloaded/MessageTooLarge 等分类改写为固定值。
+func ErrBoolWithCode(result BoolResult, fallback TransportErrorCode, prefix string) BoolResult {
+	if result.HasValue() {
+		return OkBool(result.Value)
+	}
+	code := result.Code
+	if code == TransportErrorNone {
+		code = fallback
+	}
+	return ErrBoolCode(code, prefix+result.Err)
+}
+
+// CodedError 是带机器可读分类码的 error（用于返回 error 而非 Result 的入口，
+// 如 Request.SendAsyncWithFuture、编码函数）。调用方可用 errors.As 或
+// ErrorCodeOf 取回分类码；Error() 保持与旧版 fmt.Errorf 相同的纯文本。
+type CodedError struct {
+	Code    TransportErrorCode
+	Message string
+	cause   error
+}
+
+// NewCodedError 创建一个带分类码的错误。
+func NewCodedError(code TransportErrorCode, msg string) *CodedError {
+	return &CodedError{Code: code, Message: msg}
+}
+
+// NewCodedErrorf 创建一个带分类码与格式化文案的错误。
+func NewCodedErrorf(code TransportErrorCode, format string, args ...any) *CodedError {
+	return &CodedError{Code: code, Message: formatError(format, args...)}
+}
+
+// Error 返回错误文案（与旧版 fmt.Errorf 文本一致，不含分类码前缀）。
+func (e *CodedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// Unwrap 返回底层原因（若有）。
+func (e *CodedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+// WithCause 附加底层原因并返回自身。
+func (e *CodedError) WithCause(cause error) *CodedError {
+	e.cause = cause
+	return e
+}
+
+// ErrorCodeOf 从 error 链中提取分类码；未分类返回 TransportErrorNone。
+func ErrorCodeOf(err error) TransportErrorCode {
+	if err == nil {
+		return TransportErrorNone
+	}
+	var coded *CodedError
+	if errorsAs(err, &coded) && coded != nil {
+		return coded.Code
+	}
+	return TransportErrorNone
+}
+
+// errorsAs / formatError 小包装，避免在多个文件重复导入别名。
+func errorsAs(err error, target **CodedError) bool {
+	return errors.As(err, target)
+}
+
+func formatError(format string, args ...any) string {
+	if len(args) == 0 {
+		return format
+	}
+	return fmt.Sprintf(format, args...)
 }

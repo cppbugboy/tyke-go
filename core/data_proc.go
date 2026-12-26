@@ -7,7 +7,6 @@ package core
 import (
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"unicode/utf8"
 
 	"github.com/cppbugboy/tyke-go/common"
@@ -43,7 +42,8 @@ func DecodeResponse(dataVec []byte, response *Response, dataSize *uint32) bool {
 func encodeRequest(request *Request) ([]byte, error) {
 	metadataBytes, err := json.Marshal(&request.metadata)
 	if err != nil {
-		return nil, fmt.Errorf("metadata serialization failed: %w", err)
+		return nil, common.NewCodedErrorf(common.TransportErrorEncodeFailed,
+			"metadata serialization failed: %v", err).WithCause(err)
 	}
 	return encodeCommon(&request.protocolHeader, string(metadataBytes), request.content)
 }
@@ -55,7 +55,8 @@ func encodeRequest(request *Request) ([]byte, error) {
 func encodeResponseLocked(response *Response) ([]byte, error) {
 	metadataBytes, err := json.Marshal(&response.metadata)
 	if err != nil {
-		return nil, fmt.Errorf("metadata serialization failed: %w", err)
+		return nil, common.NewCodedErrorf(common.TransportErrorEncodeFailed,
+			"metadata serialization failed: %v", err).WithCause(err)
 	}
 	return encodeCommon(&response.protocolHeader, string(metadataBytes), response.content)
 }
@@ -64,7 +65,8 @@ func encodeResponseLocked(response *Response) ([]byte, error) {
 func encodeResponse(response *Response) ([]byte, error) {
 	metadataBytes, err := json.Marshal(&response.metadata)
 	if err != nil {
-		return nil, fmt.Errorf("metadata serialization failed: %w", err)
+		return nil, common.NewCodedErrorf(common.TransportErrorEncodeFailed,
+			"metadata serialization failed: %v", err).WithCause(err)
 	}
 	return encodeCommon(&response.protocolHeader, string(metadataBytes), response.content)
 }
@@ -78,13 +80,16 @@ func encodeCommon(ph *common.ProtocolHeader, metadataString string, content []by
 	// 编码侧必须与解码侧同口径做容量校验（与 C++ DataProc::Encode 对齐）。
 	// 上限统一来自 common 包，避免与 ipc 层的定义各写一份。
 	if len(metaBytes) > common.MaxMetadataLen {
-		return nil, fmt.Errorf("metadata exceeds protocol limit (256KiB): %d bytes", len(metaBytes))
+		return nil, common.NewCodedErrorf(common.TransportErrorMessageTooLarge,
+			"metadata exceeds protocol limit (256KiB): %d bytes", len(metaBytes))
 	}
 	if len(contentBytes) > common.MaxContentLen {
-		return nil, fmt.Errorf("content exceeds protocol limit (1MiB): %d bytes", len(contentBytes))
+		return nil, common.NewCodedErrorf(common.TransportErrorMessageTooLarge,
+			"content exceeds protocol limit (1MiB): %d bytes", len(contentBytes))
 	}
 	if common.ProtocolHeaderSize+len(metaBytes)+len(contentBytes) > common.MaxMessageLen {
-		return nil, fmt.Errorf("message exceeds protocol limit (1MiB including header and metadata): %d bytes",
+		return nil, common.NewCodedErrorf(common.TransportErrorMessageTooLarge,
+			"message exceeds protocol limit (1MiB including header and metadata): %d bytes",
 			common.ProtocolHeaderSize+len(metaBytes)+len(contentBytes))
 	}
 
@@ -127,15 +132,18 @@ func encodeCommon(ph *common.ProtocolHeader, metadataString string, content []by
 type decodable interface {
 	setProtocolHeader(common.ProtocolHeader)
 	setMetadataFromJson(string) error
+	clearMetadata()
 	setContent([]byte)
 }
 
 func (r *Request) setProtocolHeader(ph common.ProtocolHeader) { r.protocolHeader = ph }
 func (r *Request) setMetadataFromJson(s string) error         { return r.metadata.FromJsonString(s) }
+func (r *Request) clearMetadata()                             { r.metadata = NewRequestMetadata() }
 func (r *Request) setContent(c []byte)                        { r.content = c }
 
 func (r *Response) setProtocolHeader(ph common.ProtocolHeader) { r.protocolHeader = ph }
 func (r *Response) setMetadataFromJson(s string) error         { return r.metadata.FromJsonString(s) }
+func (r *Response) clearMetadata()                             { r.metadata = NewResponseMetadata() }
 func (r *Response) setContent(c []byte)                        { r.content = c }
 
 // decode parses a byte slice into a decodable message (Request or Response).
@@ -149,10 +157,10 @@ func (r *Response) setContent(c []byte)                        { r.content = c }
 //     调用方可据此区分"需要更多数据"与"无效数据应丢弃",避免坏数据导致的死等
 func decode(dataVec []byte, msg decodable, dataSize *uint32) bool {
 	*dataSize = 0
-	vecSize := uint32(len(dataVec))
+	vecSize := uint64(len(dataVec))
 	headerSize := uint32(common.ProtocolHeaderSize)
 
-	if vecSize < headerSize {
+	if vecSize < uint64(headerSize) {
 		common.LogError("Data too short for header", "expected", headerSize, "got", vecSize)
 		return false
 	}
@@ -187,8 +195,8 @@ func decode(dataVec []byte, msg decodable, dataSize *uint32) bool {
 		// uint32）。契约要求 dataSize ≤ len(dataVec)，因此这里按实际可用
 		// 字节截断：已收到的这段数据属于一个无法解析的版本，只能整体丢弃，
 		// 不能返回一个大于缓冲区的"应丢弃字节数"让调用方越界。
-		if declared := uint64(headerSize) + uint64(ph.MetadataLen) + uint64(ph.ContentLen); declared > uint64(vecSize) {
-			*dataSize = vecSize
+		if declared := uint64(headerSize) + uint64(ph.MetadataLen) + uint64(ph.ContentLen); declared > vecSize {
+			*dataSize = uint32(vecSize)
 		} else {
 			*dataSize = uint32(declared)
 		}
@@ -221,10 +229,25 @@ func decode(dataVec []byte, msg decodable, dataSize *uint32) bool {
 		return false
 	}
 
-	if vecSize < headerSize+metaLen+contLen {
-		// 数据不完整:等待更多字节(dataSize 保持 0)。
-		common.LogDebug("Data incomplete", "expected", headerSize+metaLen+contLen, "got", vecSize)
+	// 逻辑消息总长（28B 头 + metadata + content）不得超过 MaxMessageLen。
+	// 与编码侧同一口径：用 64 位算术先校验边界，再判断完整性/分配内存。
+	totalLen := uint64(headerSize) + uint64(metaLen) + uint64(contLen)
+	if totalLen > uint64(common.MaxMessageLen) {
+		common.LogError("Message length exceeds limit", "len", totalLen, "max", common.MaxMessageLen)
+		*dataSize = headerSize
 		return false
+	}
+
+	if vecSize < totalLen {
+		// 数据不完整:等待更多字节(dataSize 保持 0)。
+		common.LogDebug("Data incomplete", "expected", totalLen, "got", vecSize)
+		return false
+	}
+
+	if metaLen == 0 {
+		// 空元数据：替换为空的默认元数据，不得残留上一次解码的字段/headers，
+		// 也不得残留上一次的内容（§6.1 "重新解码的陈旧状态"）。
+		msg.clearMetadata()
 	}
 
 	if metaLen > 0 {
@@ -257,9 +280,11 @@ func decode(dataVec []byte, msg decodable, dataSize *uint32) bool {
 		content := make([]byte, contLen)
 		copy(content, dataVec[contentStart:contentStart+contLen])
 		msg.setContent(content)
+	} else {
+		msg.setContent(nil)
 	}
 
-	*dataSize = headerSize + metaLen + contLen
+	*dataSize = uint32(totalLen)
 	msg.setProtocolHeader(ph)
 
 	common.LogDebug("Decode completed", "header", headerSize, "metadata", metaLen, "content", contLen, "total", *dataSize)

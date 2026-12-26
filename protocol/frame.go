@@ -39,13 +39,27 @@ func DecodeU32(data []byte) uint32 {
 }
 
 // BuildFrame 构建帧：[4B total_len(LE)][1B frame_type][payload]。
+// 载荷超过 MaxFramePayloadLen 时返回 nil（避免 total_len 截断后产出损坏帧）；
+// 需要明确错误时使用 BuildFrameChecked。
 func BuildFrame(frameType byte, payload []byte) []byte {
-	var frame []byte
-	totalLen := uint32(1 + len(payload))
+	frame, err := BuildFrameChecked(frameType, payload)
+	if err != nil {
+		return nil
+	}
+	return frame
+}
+
+// BuildFrameChecked 构建帧并校验载荷上限（≤ MaxFramePayloadLen）。
+func BuildFrameChecked(frameType byte, payload []byte) ([]byte, error) {
+	if len(payload) > int(MaxFramePayloadLen) {
+		return nil, fmt.Errorf("frame payload size %d exceeds limit %d", len(payload), MaxFramePayloadLen)
+	}
+	totalLen := uint32(1) + uint32(len(payload))
+	frame := make([]byte, 0, 4+int(totalLen))
 	EncodeU32(totalLen, &frame)
 	frame = append(frame, frameType)
 	frame = append(frame, payload...)
-	return frame
+	return frame, nil
 }
 
 // ExtractFrame 从 buffer 起始处提取一帧，返回帧类型与载荷，并从 buffer 移除已提取数据。
@@ -63,13 +77,14 @@ func ExtractFrame(buffer *[]byte) (byte, []byte, error) {
 		*buffer = (*buffer)[4:]
 		return 0, nil, fmt.Errorf("invalid frame header: total_len=%d out of range, discarding 4-byte header", totalLen)
 	}
-	if uint32(len(*buffer)) < 4+totalLen {
-		return 0, nil, fmt.Errorf("buffer incomplete: expected %d bytes, got %d", 4+totalLen, len(*buffer))
+	frameSize := uint64(4) + uint64(totalLen)
+	if uint64(len(*buffer)) < frameSize {
+		return 0, nil, fmt.Errorf("buffer incomplete: expected %d bytes, got %d", frameSize, len(*buffer))
 	}
 	frameType := (*buffer)[4]
 	payload := make([]byte, totalLen-1)
-	copy(payload, (*buffer)[5:4+totalLen])
-	*buffer = (*buffer)[4+totalLen:]
+	copy(payload, (*buffer)[5:frameSize])
+	*buffer = (*buffer)[frameSize:]
 	return frameType, payload, nil
 }
 
@@ -84,7 +99,12 @@ type FragmentReassembly struct {
 // Reset 为新的消息初始化（或重新初始化）重组缓冲区，
 // 设置给定的预期总大小。
 func (r *FragmentReassembly) Reset(totalSize uint32) {
-	r.Buffer = make([]byte, totalSize)
+	if totalSize == 0 || totalSize > MaxMessageSize {
+		// 非法 total 不分配内存；ApplyFragment 会在此之前拒绝。
+		r.Buffer = nil
+	} else {
+		r.Buffer = make([]byte, totalSize)
+	}
 	r.Total = totalSize
 	r.Received = 0
 	r.NextOffset = 0
@@ -151,19 +171,20 @@ func BuildBatchPayload(msgs [][]byte) ([]byte, error) {
 	// 剩下 ~1GB 的帧体被当成新帧解析 —— 流永久失步。
 	//
 	// 例如 8 条 × 1MB 会产出 total_len=8388614 的超限帧（上限 1048577）。
-	total := 0
+	total := uint64(0)
 	for _, m := range msgs {
-		if len(m) == 0 || uint32(len(m)) > MaxMessageSize {
+		if len(m) == 0 || uint64(len(m)) > uint64(MaxMessageSize) {
 			return nil, fmt.Errorf("invalid batch sub-message size: %d", len(m))
 		}
-		total += 4 + len(m)
-	}
-	if uint32(total) > MaxFramePayloadLen {
-		return nil, fmt.Errorf("batch total size %d exceeds frame payload limit %d",
-			total, MaxFramePayloadLen)
+		// 用 64 位累计，避免超大输入在 int/uint32 上回绕。
+		total += 4 + uint64(len(m))
+		if total > uint64(MaxFramePayloadLen) {
+			return nil, fmt.Errorf("batch total size %d exceeds frame payload limit %d",
+				total, MaxFramePayloadLen)
+		}
 	}
 
-	out := make([]byte, 0, total)
+	out := make([]byte, 0, int(total))
 	for _, m := range msgs {
 		EncodeU32(uint32(len(m)), &out)
 		out = append(out, m...)
@@ -208,6 +229,9 @@ func ParseBatchPayload(payload []byte) ([][]byte, error) {
 //   - offset 必须精确等于已接收字节数（拒绝重复分片与空洞分片）；
 //   - offset + chunk 不得越过 total_size。
 func ApplyFragment(r *FragmentReassembly, totalSize, offset uint32, chunk []byte) (bool, error) {
+	if totalSize == 0 || totalSize > MaxMessageSize {
+		return false, fmt.Errorf("invalid fragment total_size: %d (must be in [1, %d])", totalSize, MaxMessageSize)
+	}
 	if offset == 0 {
 		r.Reset(totalSize)
 	} else if r.Total != totalSize {

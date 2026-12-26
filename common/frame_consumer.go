@@ -48,6 +48,9 @@ type ClientConsumeOutcome struct {
 	GotMessage bool
 	// Error 非 nil 表示协议错误；调用方应结束读循环。
 	Error error
+	// Messages 按到达顺序列出本轮解析出的每条逻辑消息（批量帧的子消息逐条列出；
+	// 空消息表现为长度 0 的切片）。out 仍保存它们拼接后的历史兼容视图。
+	Messages [][]byte
 }
 
 // FrameConsumer 把读缓冲里的字节变成逻辑消息。

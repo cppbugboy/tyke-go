@@ -171,7 +171,7 @@ func (l *pipeListener) acceptLoop(firstPipe windows.Handle) {
 		}
 		ev, err := windows.CreateEvent(nil, 1, 0, nil)
 		if err != nil {
-			// 句柄耗尽：和其它实例创建失败一样退避重试，不让槽位永久退役。
+			// 句柄耗尽：和其它实例创建失败一样退避重试，不让槽位永久失效。
 			_ = windows.CloseHandle(pipe)
 			pipe = windows.InvalidHandle
 			if l.isClosed() {

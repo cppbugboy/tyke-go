@@ -42,7 +42,7 @@ func FuzzDecodeRequest(f *testing.F) {
 // FuzzDecodeResponse 验证任意字节都不会让响应解码 panic。
 func FuzzDecodeResponse(f *testing.F) {
 	valid := NewResponse()
-	valid.SetResult(0, "ok").SetTopic("t")
+	valid.SetResult(0, "ok")
 	valid.SetContent(0, []byte("payload"))
 	if encoded, err := EncodeResponse(valid); err == nil {
 		f.Add(encoded)

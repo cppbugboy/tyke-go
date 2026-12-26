@@ -132,7 +132,7 @@ func (s *IPCServer) Start(serverName string, callback ServerRecvDataCallback) co
 	result := s.impl.Start(serverName, callback)
 	if !result.HasValue() {
 		common.LogError("IPC server start failed", "error", result.Err)
-		return common.ErrBool("server start failed: " + result.Err)
+		return common.ErrBoolWithCode(result, common.TransportErrorInternal, "server start failed: ")
 	}
 	common.LogInfo("IPC server started successfully")
 	return common.OkBool(true)
@@ -151,7 +151,7 @@ func (s *IPCServer) SendToClient(id ClientId, data []byte) common.BoolResult {
 	result := s.impl.SendToClient(id, data)
 	if !result.HasValue() {
 		common.LogError("SendToClient failed", "client_id", id, "error", result.Err)
-		return common.ErrBool("send to client failed: " + result.Err)
+		return common.ErrBoolWithCode(result, common.TransportErrorInternal, "send to client failed: ")
 	}
 	return common.OkBool(true)
 }
@@ -180,4 +180,27 @@ func (s *IPCServer) ConnectedClientCount() int {
 		return counter.ConnectedClientCount()
 	}
 	return 0
+}
+
+// SetConnectionExempt 设置某连接是否豁免服务端级/进程级容量预算（逃生路径）。
+//
+// 豁免只跳过跨连接与进程级预算，仍受每连接条数/字节/写队列限额约束。
+// 返回 false 表示连接不存在或实现不支持预算控制。
+// 与 C++ `IpcServer::SetConnectionExempt`、Rust `Server::set_connection_exempt` 同构。
+func (s *IPCServer) SetConnectionExempt(id ClientId, exempt bool) bool {
+	if ctl, ok := s.impl.(BudgetController); ok {
+		return ctl.SetConnectionExempt(id, exempt)
+	}
+	common.LogWarn("Server implementation does not support SetConnectionExempt, ignored")
+	return false
+}
+
+// GetBudgetSnapshot 返回服务端级容量预算快照（待派发 / 待写分开计费）。
+//
+// 审计/诊断用；实现不支持预算控制时返回零值快照（Limit 0 表示不限制）。
+func (s *IPCServer) GetBudgetSnapshot() ServerBudgetSnapshot {
+	if ctl, ok := s.impl.(BudgetController); ok {
+		return ctl.GetBudgetSnapshot()
+	}
+	return ServerBudgetSnapshot{}
 }

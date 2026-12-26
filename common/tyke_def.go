@@ -161,8 +161,7 @@ var stringToContentType = map[string]ContentType{
 }
 
 // MessageType 定义 IPC 消息类型枚举。它区分同步请求、
-// 异步变体（发后即忘、回调、Future）及其对应的响应类型，
-// 以及发布/订阅扩展（Subscribe/Unsubscribe/Publish/Event）。
+// 异步变体（发后即忘、回调、Future）及其对应的响应类型。
 type MessageType uint32
 
 const (
@@ -175,11 +174,6 @@ const (
 	MessageTypeResponseAsync       MessageType = 6
 	MessageTypeResponseAsyncFunc   MessageType = 7
 	MessageTypeResponseAsyncFuture MessageType = 8
-	// 发布/订阅扩展（与 C++ 端 MessageType 严格同步）。
-	MessageTypeSubscribe   MessageType = 9
-	MessageTypeUnsubscribe MessageType = 10
-	MessageTypePublish     MessageType = 11
-	MessageTypeEvent       MessageType = 12
 )
 
 // ProtocolHeader 是固定大小的 Tyke IPC 协议头（28 字节）。
@@ -215,7 +209,7 @@ func IsKnownContentType(s string) bool {
 //
 // 与 ParseContentType 的区别只在**失败的表达方式**：这里用第二个返回值，
 // 而不是悄悄给一个兜底值。需要自己决定"未知/空该怎么处理"的调用方
-// （例如发布路径要把未知类型按 binary 交付，与 C++ 侧一致）应当用本函数：
+// 应当用本函数：
 //
 //	ct := common.ContentTypeBinary // 默认：未知按二进制交付
 //	if parsed, ok := common.TryParseContentType(s); ok {

@@ -33,6 +33,9 @@ var (
 	TransportSendBatch func(serverName string, msgs [][]byte, timeoutMs uint32) BoolResult
 	// TransportConnectedClients 读取当前已建立连接数。
 	TransportConnectedClients func() int64
+	// TransportWakeDeferredDispatch 尝试重新投递一条因协程池满/停止而被推迟的
+	// 排空任务（单次 O(1)）。由组件协程池每完成一个任务调用，不得阻塞。
+	TransportWakeDeferredDispatch func()
 )
 
 // SafeTransportConnectedClients 读取连接数；未链接传输实现时返回 0。
@@ -41,6 +44,13 @@ func SafeTransportConnectedClients() int64 {
 		return 0
 	}
 	return TransportConnectedClients()
+}
+
+// SafeTransportWakeDeferredDispatch 是 TransportWakeDeferredDispatch 的 nil 安全包装。
+func SafeTransportWakeDeferredDispatch() {
+	if TransportWakeDeferredDispatch != nil {
+		TransportWakeDeferredDispatch()
+	}
 }
 
 // SafeTransportSendBytes 是 TransportSendBytes 的 nil 安全包装。
